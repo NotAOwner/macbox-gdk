@@ -797,13 +797,18 @@ fn drain_uploads_into(
     frame: u64,
     uploads: &mut super::Stream,
 ) -> (Vec<super::texture::Staging>, std::sync::RwLockReadGuard<'static, ()>) {
-    let early = crate::follow_mip::skip_on().then(crate::descriptor::metal::take_late_entries);
+    // Snapshot `LATE` *before* draining `UNTRIED` / `VIEWED`: writers always
+    // push `UNTRIED` before `LATE`, so taking `LATE` first guarantees no
+    // descriptor written mid-detile is ever published to the live GPU heap
+    // before its texture upload is emitted in the same stream.
+    let skip_on = crate::follow_mip::skip_on();
+    let late = crate::descriptor::metal::take_late_entries();
     let mut prepared = if full {
         super::texture::refresh_viewed_prepared(frame)
     } else {
         super::texture::refresh_untried_prepared(frame)
     };
-    if early.is_some() {
+    if skip_on {
         prepared.extend(super::texture::refresh_untried_prepared(frame));
     }
     // Hold `BUILDING.read` only AFTER Phase 2 detiling (never across `refresh_*`,
@@ -827,9 +832,10 @@ fn drain_uploads_into(
             guard
         }
     };
-    match early {
-        None => staging.extend(crate::descriptor::metal::take_late(uploads)),
-        Some(late) => staging.extend(crate::descriptor::metal::take_late_skipping(late, uploads)),
+    if skip_on {
+        staging.extend(crate::descriptor::metal::take_late_skipping(late, uploads));
+    } else {
+        staging.extend(crate::descriptor::metal::publish_late_entries(late, uploads));
     }
     (staging, building)
 }

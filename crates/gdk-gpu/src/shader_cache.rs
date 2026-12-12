@@ -145,15 +145,26 @@ fn key(translator: &str, encoding: &[u8], limit: u32, wave32: bool) -> [u8; 32] 
     *h.finalize().as_bytes()
 }
 
-/// Whether translations put 64-bit image atomics under locks: under Wine,
-/// whose D3DMetal claims the atomics and leaves the texels untouched.
+/// Whether translations put 64-bit image atomics under locks: under Wine on
+/// D3DMetal (which claims the atomics and leaves texels untouched) and on
+/// pre-Apple9 native Metal GPUs without hardware `RG32_UINT` texture atomics.
+/// Apple9+ (`gpu_family >= 1009`) native Metal uses native hardware atomics.
 /// `MACBOX_ATOMIC_LOCKS=0` or `1` overrides.
 fn atomic_locks() -> bool {
     static LOCKS: OnceLock<bool> = OnceLock::new();
     *LOCKS.get_or_init(|| match std::env::var("MACBOX_ATOMIC_LOCKS").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => under_wine(),
+        _ => {
+            #[cfg(windows)]
+            {
+                under_wine() && !(crate::metal::on() && crate::metal::supports_rg32_shader_atomic())
+            }
+            #[cfg(not(windows))]
+            {
+                under_wine()
+            }
+        }
     })
 }
 

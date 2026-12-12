@@ -822,13 +822,25 @@ pub struct MetalPhysicalHeap {
 }
 
 impl MetalPhysicalHeap {
-    /// Allocates a zeroed, resident shared Metal buffer of `len` bytes
-    /// (64 KiB aligned).
+    /// Allocates a zeroed shared Metal buffer of `len` bytes (64 KiB aligned).
+    /// Unless `MACBOX_METAL_PHYS_LAZY=0`, the buffer stays out of Metal's wired
+    /// residency set until GPU work first translates a mapped slice into it.
     pub fn new(len: usize) -> Option<Self> {
         if len == 0 || !len.is_multiple_of(PAGE) {
             return None;
         }
-        let buf = crate::metal::metal()?.new_buffer(len)?;
+        static PHYS_LAZY: OnceLock<bool> = OnceLock::new();
+        let lazy = *PHYS_LAZY.get_or_init(|| {
+            !matches!(
+                std::env::var("MACBOX_METAL_PHYS_LAZY").ok().as_deref().map(str::trim),
+                Some("0" | "off" | "OFF" | "false" | "FALSE")
+            )
+        });
+        let m = crate::metal::metal()?;
+        let buf = if lazy { m.new_buffer_lazy(len)? } else { m.new_buffer(len)? };
+        if lazy {
+            crate::metal::memory::register_lazy_phys_handle(buf.handle);
+        }
         Some(Self {
             handle: buf.handle,
             gpu: buf.gpu,
@@ -893,6 +905,7 @@ pub unsafe fn metal_detach_view(at: usize, len: usize) -> bool {
 
 impl Drop for MetalPhysicalHeap {
     fn drop(&mut self) {
+        crate::metal::memory::unregister_lazy_phys_handle(self.handle);
         crate::metal::memory::bury(self.handle);
     }
 }

@@ -600,10 +600,58 @@ fn touch_used(w: &Wrap) {
     }
 }
 
+/// Synchronized lazy residency promotion for `MetalPhysicalHeap` backing chunks
+/// allocated with `new_buffer_lazy`: multiple `wrap_slice` views share one
+/// chunk handle, so promotion happens once atomically on first GPU use.
+static LAZY_PHYS: Mutex<Option<std::collections::HashMap<Handle, std::sync::Arc<Once>>>> = Mutex::new(None);
+static LAZY_PHYS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn register_lazy_phys_handle(handle: Handle) {
+    let mut guard = LAZY_PHYS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    if map.insert(handle, std::sync::Arc::new(Once::new())).is_none() {
+        LAZY_PHYS_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn unregister_lazy_phys_handle(handle: Handle) {
+    if LAZY_PHYS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = LAZY_PHYS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut()
+        && map.remove(&handle).is_some()
+    {
+        LAZY_PHYS_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn promote_lazy_phys_handle(handle: Handle) {
+    if LAZY_PHYS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let once = {
+        let guard = LAZY_PHYS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|m| m.get(&handle).cloned())
+    };
+    if let Some(once) = once {
+        once.call_once(|| {
+            if let Some(m) = super::metal() {
+                m.set_resident(handle, true);
+            }
+            unregister_lazy_phys_handle(handle);
+        });
+    }
+}
+
 fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
     let offset = va - start;
     if !w.touched.load(Ordering::Relaxed) {
         w.touched.store(true, Ordering::Release);
+    }
+    if !w.owned {
+        promote_lazy_phys_handle(w.handle);
     }
     w.promote_if_lazy(|| {
         if let Some(m) = super::metal() {
@@ -715,17 +763,10 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
 /// aligned window, stopping at any unmapped gap) and ensures the span has a
 /// heap pair slot (`Place::id`).
 pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
-    const CHUNK: u64 = 16 << 20;
-    const MAX_BUF: u64 = 32 << 20;
+    const CHUNK: u64 = 64 << 20;
     let buf = crate::shadow::buffer_holding(va, 1);
     let (lo_limit, hi_limit) = match buf {
-        Some((start, len)) if len <= MAX_BUF => (start as usize, start.saturating_add(len) as usize),
-        Some((start, len)) => {
-            let end = start.saturating_add(len);
-            let lo = (va & !(CHUNK - 1)).max(start);
-            let hi = lo.saturating_add(2 * CHUNK).min(end);
-            (lo as usize, hi as usize)
-        }
+        Some((start, len)) => (start as usize, start.saturating_add(len) as usize),
         None => {
             let lo = va & !(CHUNK - 1);
             (lo as usize, lo.saturating_add(2 * CHUNK) as usize)
@@ -1743,6 +1784,11 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
             let adj_touched = map.range(..at).next_back().is_some_and(|(&s, w)| s + w.len == at && w.touched.load(Ordering::Acquire))
                 || map.get(&at.saturating_add(len)).is_some_and(|w| w.touched.load(Ordering::Acquire));
             let id = super::pages::added(at as u64, len as u64, gpu);
+            if let Some(pid) = id
+                && !super::pages::exposed_or_covered_ids(&[pid]).is_empty()
+            {
+                promote_lazy_phys_handle(handle);
+            }
             map.insert(
                 at,
                 Wrap {
@@ -1787,6 +1833,11 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         let adj_touched = map.range(..at).next_back().is_some_and(|(&s, w)| s + w.len == at && w.touched.load(Ordering::Acquire))
             || map.get(&at.saturating_add(len)).is_some_and(|w| w.touched.load(Ordering::Acquire));
         let id = super::pages::added(at as u64, len as u64, gpu);
+        if let Some(pid) = id
+            && !super::pages::exposed_or_covered_ids(&[pid]).is_empty()
+        {
+            promote_lazy_phys_handle(handle);
+        }
         map.insert(
             at,
             Wrap {
@@ -1897,7 +1948,8 @@ fn note_page_used(va: u64, len: u64) {
     let first = va >> 16;
     let last = va.saturating_add(len.max(1) - 1) >> 16;
     for page in first..=last.min(first.saturating_add(4095)) {
-        PAGE_USED[page as usize & (USE_SLOTS - 1)].store(stamp, Ordering::Relaxed);
+        let slot = ((page ^ (page >> 16)) as usize) & (USE_SLOTS - 1);
+        PAGE_USED[slot].store(stamp, Ordering::Relaxed);
     }
 }
 
@@ -1986,7 +2038,8 @@ fn cold_unresident_pass(frame: u64) {
             let last = (start.saturating_add(w.len).saturating_add(0xFFFF)) >> 16;
             let mut any_hot = false;
             for page in first..last {
-                let at = PAGE_USED[page & (USE_SLOTS - 1)].load(Ordering::Relaxed);
+                let slot = (page ^ (page >> 16)) & (USE_SLOTS - 1);
+                let at = PAGE_USED[slot].load(Ordering::Relaxed);
                 if at != 0 && now.saturating_sub(at) < COLD_FRAMES {
                     any_hot = true;
                     break;

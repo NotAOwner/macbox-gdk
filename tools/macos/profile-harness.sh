@@ -78,7 +78,7 @@ def parse_run_log(path):
                 if rec:
                     data["gpu_ms"].append(rec)
             elif "macbox_metal: color_ms/frame" in line and data["gpu_ms"]:
-                for key, value in parse_kv_floats(line).items():
+                for key, value in number_fields(line).items():
                     data["gpu_ms"][-1]["color_" + key] = value
             elif "macbox_metal: stats/frame" in line:
                 rec = {}

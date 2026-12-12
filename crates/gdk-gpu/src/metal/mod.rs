@@ -108,14 +108,12 @@ pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
 pub(crate) fn gpu_family() -> u64 {
     GPU_FAMILY.load(Ordering::Relaxed)
 }
 
 /// Matches `format_supports_shader_atomic` in `tools/macos/metal-bridge-submit.sh`:
 /// `RG32_UINT` / `RG32_SINT` texture atomics require `gpu_family >= 1009` (Apple9+).
-#[cfg(test)]
 pub(crate) fn supports_rg32_shader_atomic() -> bool {
     gpu_family() >= 1009
 }
@@ -402,6 +400,12 @@ impl Metal {
     /// zero-filling reused heap memory (for callers that overwrite all bytes).
     pub(crate) fn new_buffer_unzeroed(&self, len: usize) -> Option<SharedBuffer> {
         self.new_buffer_with_flags(len, 1)
+    }
+
+    /// Allocates a standalone shared Metal buffer without adding it to Metal's
+    /// residency set until first GPU translation (`flags = 2`).
+    pub(crate) fn new_buffer_lazy(&self, len: usize) -> Option<SharedBuffer> {
+        self.new_buffer_with_flags(len, 2)
     }
 
     fn new_buffer_with_flags(&self, len: usize, flags: u64) -> Option<SharedBuffer> {

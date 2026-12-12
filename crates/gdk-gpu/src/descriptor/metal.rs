@@ -2477,6 +2477,7 @@ fn forget_late(heap: usize) {
 /// Records into `stream`, after the uploads it holds, the GPU's writes of
 /// the late entries: each slot's last. The staging memory to keep until
 /// the GPU ran it.
+#[cfg(test)]
 pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::metal::texture::Staging> {
     if !HAS_LATE.load(Ordering::Acquire) {
         return None;
@@ -2506,7 +2507,8 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
 }
 
 /// `MACBOX_TEX_SKIP_UNNAMED`: the late entries as they stand, taken before the
-/// drain's upload passes ([`take_late_skipping`] writes them after those passes).
+/// drain's upload passes ([`publish_late_entries`] or [`take_late_skipping`]
+/// writes them after those passes).
 pub(crate) fn take_late_entries() -> Vec<LateEntry> {
     if !HAS_LATE.load(Ordering::Acquire) {
         return Vec::new();
@@ -2514,6 +2516,34 @@ pub(crate) fn take_late_entries() -> Vec<LateEntry> {
     let mut q = LATE.lock().unwrap_or_else(|e| e.into_inner());
     HAS_LATE.store(false, Ordering::Release);
     std::mem::take(&mut *q)
+}
+
+/// Writes `late` (snapshotted by [`take_late_entries`] *before* the drain's
+/// upload passes) into `stream` after its uploads, guaranteeing no late
+/// descriptor published concurrently during Rayon detiling can ever precede
+/// its texture's upload.
+pub(crate) fn publish_late_entries(
+    late: Vec<LateEntry>,
+    stream: &mut crate::metal::Stream,
+) -> Option<crate::metal::texture::Staging> {
+    if late.is_empty() {
+        return None;
+    }
+    let heaps = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heaps: HashMap<usize, Arc<MetalHeap>> = HashMap::default();
+        if let Some(live_map) = live.as_ref() {
+            for &(h, ..) in &late {
+                if !heaps.contains_key(&h)
+                    && let Some(arc) = live_map.get(&h).and_then(Weak::upgrade)
+                {
+                    heaps.insert(h, arc);
+                }
+            }
+        }
+        heaps
+    };
+    write_late(late, heaps, stream)
 }
 
 /// `MACBOX_TEX_SKIP_UNNAMED`: writes `late` (taken by [`take_late_entries`]
@@ -5478,7 +5508,9 @@ mod tests {
         let before = test_hashes(&t);
         drain((1 << 43) + 4);
         assert_eq!(test_changed(&t, &before), [3], "off: uploaded in that drain (planned after the naming)");
-        assert!(!queued(4), "off: the entry made during the drain is written in it");
+        assert!(queued(4), "off: the entry made during the drain waits for the next drain so it never precedes its upload");
+        drain((1 << 43) + 5);
+        assert!(!queued(4), "off: published cleanly on the following drain");
         assert_eq!((fm::get(C::Late), fm::get(C::LateUnup)), (late0 + 1, unup0));
         test_done(&t);
         fm::force_skip(None);

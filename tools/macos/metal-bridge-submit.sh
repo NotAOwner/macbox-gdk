@@ -4378,11 +4378,13 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
+        int no_resident = (a->flags & 2) != 0;
         // Suballocate 64 KiB-multiple sections up to 32 MiB from shared heaps
         // (64 MiB default, 8 MiB under tight_heaps); verify 16 KiB page
-        // alignment required by mach_vm_remap.
+        // alignment required by mach_vm_remap. Lazy-resident physical chunks
+        // (`flags & 2`) bypass shared heaps so they stay unresident until GPU touch.
         const NSUInteger buf_heap_bytes = tight_heaps() ? BUF_HEAP_BYTES_TIGHT : BUF_HEAP_BYTES_DEFAULT;
-        if (a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
+        if (!no_resident && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
             if (sa.size > 0 && sa.size <= buf_heap_bytes) {
                 os_unfair_lock_lock(&buf_heap_lock);
@@ -4445,8 +4447,10 @@ static NTSTATUS make_buffer(void *p)
         } else {
             b = [device newBufferWithLength:a->len options:opts];
             if (!b) return 0;
-            make_resident(b);
-            commit_residency_added_now();
+            if (!no_resident) {
+                make_resident(b);
+                commit_residency_added_now();
+            }
             atomic_fetch_add(&res_sbuf_cnt, 1);
             atomic_fetch_add(&res_sbuf_bytes, (u64)b.allocatedSize);
         }
