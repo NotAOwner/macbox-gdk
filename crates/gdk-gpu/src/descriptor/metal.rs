@@ -158,6 +158,50 @@ fn placed_buf_meta(shape_id: u32) -> Option<PlacedBufMeta> {
     meta
 }
 
+/// Only opt-in: the ordinary descriptor path does not allocate a cache.
+fn inline_buffer_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MACBOX_METAL_BUFFER_CACHE").as_deref() == Ok("1"))
+}
+
+#[derive(Clone, Copy)]
+struct CachedInlineBuffer {
+    key: u64,
+    epoch: u64,
+    frame: u64,
+    va: u64,
+    size: u64,
+    unordered: bool,
+    entry: Entry,
+    words: [u32; 4],
+    stride: u32,
+    place: crate::metal::memory::Place,
+}
+
+impl CachedInlineBuffer {
+    fn matches(self, key: u64, epoch: u64, frame: u64) -> bool {
+        self.key == key && self.epoch == epoch && self.frame == frame
+    }
+}
+
+const INLINE_BUFFER_CACHE_LEN: usize = 4096;
+thread_local! {
+    static INLINE_BUFFER_CACHE: std::cell::RefCell<Box<[Option<CachedInlineBuffer>]>> =
+        std::cell::RefCell::new(vec![None; INLINE_BUFFER_CACHE_LEN].into_boxed_slice());
+}
+
+fn inline_buffer_cache_index(key: u64) -> usize {
+    (((key ^ (key >> 29)).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 52) as usize
+}
+
+/// Caller holds BUILDING.read, as for the existing wrap translation cache.
+fn lookup_inline_buffer(key: u64) -> Option<CachedInlineBuffer> {
+    let hit = INLINE_BUFFER_CACHE.with(|cache| cache.borrow()[inline_buffer_cache_index(key)])?;
+    let epoch = crate::metal::memory::epochs().0;
+    (hit.matches(key, epoch, crate::frame::current()) && !is_wrap_dead(hit.place.wrap_id))
+        .then_some(hit)
+}
+
 /// Chunk size (`1 << WRAP_CHUNK_SHIFT` = 1,024 slots) used by [`USES`] so
 /// per-slot buffer rewrites stay lock-free once their wrap is registered in the
 /// chunk, while `forget_uses` only scans chunks that touched the gone wrap.
@@ -1302,6 +1346,7 @@ impl MetalHeap {
             let mut placed_inserts: Vec<(u64, CachedMetalView)> = Vec::new();
             let forgot_before = super::views_forgot();
             let epoch_before = crate::metal::memory::wrap_epoch();
+            let cache_inline = inline_buffer_cache_enabled();
             let mut last_chunk_wrap: (u32, u64) = (u32::MAX, 0);
             let mut pos = 0usize;
             while pos < count {
@@ -1329,6 +1374,31 @@ impl MetalHeap {
                         k_clr += 1;
                         if let Some(d) = self.clear_in_stripe(&mut stripe, idx, unwritten_entry, Some(&mut stripe_late)) {
                             drops.push(d);
+                        }
+                    } else if cache_inline
+                        && !self.sampler
+                        && (kind == super::inline::CONSTANT || kind == super::inline::PLACED)
+                        && let Some(hit) = lookup_inline_buffer(key)
+                        && (kind != super::inline::CONSTANT || hit.entry.view == default_stand)
+                    {
+                        if kind == super::inline::CONSTANT {
+                            k_cbv += 1;
+                        } else {
+                            k_plc += 1;
+                        }
+                        // Keep tracking, pinning and residency identical to translation.
+                        pages::name_holding(hit.va, hit.size);
+                        crate::metal::memory::use_cached_inline_place(hit.place, hit.va, hit.size);
+                        let (d, n) = self.store_inline_buffer_in_stripe(
+                            &mut stripe, idx, key, hit.va, hit.size, hit.unordered, hit.entry,
+                            hit.place.wrap_id, hit.entry.view, 0, hit.words, hit.stride,
+                            epoch_before, &mut last_chunk_wrap, Some(&mut stripe_late),
+                        );
+                        if let Some(d) = d {
+                            drops.push(d);
+                        }
+                        if let Some(n) = n {
+                            noted.push(n);
                         }
                     } else if !self.sampler && let Some((addr, size)) = super::inline::constant_parts(i, generation) {
                         k_cbv += 1;
@@ -1602,27 +1672,63 @@ impl MetalHeap {
         )>,
         Option<(u64, u32)>,
     ) {
-        let idx_u = index as usize;
-        let bit = 1u64 << (idx_u & 63);
         pages::name_holding(va, size);
-        let (entry, wrap_id, null_view, missed_va) = match crate::metal::memory::translate(va, size) {
-            Some(p) => {
-                // Cut short: re-mirror this slot when the rest arrives, as typed views do.
-                let wait = if (p.left as u64) < size { cut_waits_on(va, size) } else { 0 };
-                (
-                    Entry { gpu: p.gpu, view: stand, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) },
-                    p.wrap_id,
-                    stand,
-                    wait,
-                )
+        let (entry, wrap_id, null_view, missed_va) = match crate::metal::memory::translate_checked(va, size) {
+            Some((p, single)) => {
+                // Do not cache partial mappings, multi-wrap spans or stand-ins.
+                let complete = (p.left as u64) >= size;
+                let wait = if complete { 0 } else { cut_waits_on(va, size) };
+                let entry = Entry { gpu: p.gpu, view: stand, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) };
+                if single && complete && size != 0 && p.wrap_id != 0 && inline_buffer_cache_enabled() {
+                    let hit = CachedInlineBuffer {
+                        key, epoch: crate::metal::memory::epochs().0, frame: crate::frame::current(),
+                        va, size, unordered, entry, words, stride: stride_val, place: p,
+                    };
+                    INLINE_BUFFER_CACHE.with(|cache| cache.borrow_mut()[inline_buffer_cache_index(key)] = Some(hit));
+                }
+                (entry, p.wrap_id, stand, wait)
             }
             None => (
                 Entry { gpu: 0, view: stand, metadata: 0 },
-                0u64,
+                0,
                 if null_view_always_stand { stand } else { 0 },
                 va,
             ),
         };
+        self.store_inline_buffer_in_stripe(
+            stripe, index, key, va, size, unordered, entry, wrap_id, null_view,
+            missed_va, words, stride_val, epoch_before, last_chunk_wrap, late_batch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn store_inline_buffer_in_stripe(
+        &self,
+        stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
+        index: u32,
+        key: u64,
+        va: u64,
+        size: u64,
+        unordered: bool,
+        entry: Entry,
+        wrap_id: u64,
+        null_view: u64,
+        missed_va: u64,
+        words: [u32; 4],
+        stride_val: u32,
+        epoch_before: u64,
+        last_chunk_wrap: &mut (u32, u64),
+        late_batch: Option<&mut Vec<StripeLateEntry>>,
+    ) -> (
+        Option<(
+            Option<super::ViewPin>,
+            Option<Arc<crate::metal::texture::MetalTexture>>,
+            Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+        )>,
+        Option<(u64, u32)>,
+    ) {
+        let idx_u = index as usize;
+        let bit = 1u64 << (idx_u & 63);
         let mut old_tex = None;
         let mut old_depth = None;
         if (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
@@ -4444,6 +4550,28 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_buffer_cache_rejects_a_reused_slot_or_stale_mapping() {
+        let key = 0x1000_0000_0000_0001;
+        let slot = inline_buffer_cache_index(key);
+        let collision = (1..=100_000)
+            .map(|delta| key + delta)
+            .find(|&other| inline_buffer_cache_index(other) == slot)
+            .expect("a colliding descriptor key");
+        let hit = CachedInlineBuffer {
+            key, epoch: 4, frame: 9, va: 0x10000, size: 16, unordered: false,
+            entry: Entry::default(), words: [0; 4], stride: 0,
+            place: crate::metal::memory::Place {
+                handle: 1, offset: 0, wrap_offset: 0, gpu: 0x20000, left: 64,
+                id: None, wrap_id: 1,
+            },
+        };
+        assert!(hit.matches(key, 4, 9));
+        assert!(!hit.matches(collision, 4, 9));
+        assert!(!hit.matches(key, 5, 9));
+        assert!(!hit.matches(key, 4, 10));
+    }
 
     #[test]
     fn placed_texture_shard_spaces_sweeps_and_enforces_its_limit() {

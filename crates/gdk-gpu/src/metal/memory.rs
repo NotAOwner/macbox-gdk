@@ -1374,6 +1374,14 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
     translate_checked(va, len).map(|(p, _)| p)
 }
 
+/// Preserve the cached-translation side effects. The caller has validated the
+/// single wrap against the current frame and unmap epoch under BUILDING.read.
+pub(crate) fn use_cached_inline_place(place: Place, va: u64, len: u64) {
+    collect(place.handle, place.wrap_id);
+    note_page_used(va, len);
+    ensure_resident(place.handle);
+}
+
 /// Like [`translate`], also reporting whether the returned `Place` is a single
 /// contiguous wrap (safe to range-cache for smaller sub-ranges while
 /// `unmap_epoch` is unchanged) rather than a multi-wrap span.
@@ -1406,9 +1414,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         }
         None
     }) {
-        collect(hit.handle, hit.wrap_id);
-        note_page_used(va, len);
-        ensure_resident(hit.handle);
+        use_cached_inline_place(hit, va, len);
         return Some((hit, is_single));
     }
     let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
