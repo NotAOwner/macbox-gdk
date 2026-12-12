@@ -707,7 +707,7 @@ static u64 completed_serial(void)
 
 // Opt-in GPU stream profiler (`MACBOX_METAL_STATS=1`: counts/frame;
 // `MACBOX_METAL_STATS=2`: counts/frame + Apple Silicon hardware GPU pass timestamps).
-static int metal_stats = -1;
+static _Atomic int metal_stats = -1;
 struct stream_stats {
     u64 frames, cbs, words, tlab_bytes;
     u64 compute_enc, render_enc, blit_enc, render_pipelined, render_merged, color_folds;
@@ -869,11 +869,22 @@ static MTLTimestamp gprof_cal_gpu;
 
 static int stats_enabled(void)
 {
-    if (metal_stats < 0) {
+    int level = atomic_load_explicit(&metal_stats, memory_order_relaxed);
+    if (level < 0) {
         const char *v = getenv("MACBOX_METAL_STATS");
-        metal_stats = (v && v[0]) ? atoi(v) : 0;
+        int configured = (v && v[0]) ? atoi(v) : 0;
+        // A concurrent initializer must not undo a finished one-shot capture.
+        if (atomic_compare_exchange_strong_explicit(
+                &metal_stats, &level, configured, memory_order_relaxed, memory_order_relaxed))
+            level = configured;
     }
-    return metal_stats;
+    return level;
+}
+
+static int stats_capture_complete(const char *sample_once, double cb_ms, u64 frames)
+{
+    return sample_once && sample_once[0] && strcmp(sample_once, "0") != 0
+        && cb_ms >= 35.0 && frames >= 15;
 }
 
 // Opt-in Metal encoder execution status (`MACBOX_METAL_ERROR_INFO`):
@@ -1192,6 +1203,12 @@ static void stats_maybe_report_locked(void)
                         rsnap[i].ticks * to_ms, rsnap[i].encs / f);
             }
             fprintf(stderr, "]\n");
+            // Stop only after writing a complete hardware timing report.
+            if (stats_capture_complete(getenv("MACBOX_METAL_SAMPLE_ONCE"), cb_ms, gstats.frames)) {
+                atomic_store_explicit(&metal_stats, 0, memory_order_relaxed);
+                fprintf(stderr, "macbox_metal: MACBOX_METAL_SAMPLE_ONCE captured window (cb=%.2fms n=%llu); disabling bridge profiler\n",
+                        cb_ms, gstats.frames);
+            }
         }
         gprof_cal_wall_ns = w1;
         gprof_cal_gpu = g1;
