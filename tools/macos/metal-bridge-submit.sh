@@ -802,7 +802,7 @@ static NTSTATUS submit(void *p)
                                             .counted = co[5] != 0,
                                             .widest = (uint32_t)co[7],
                                             .vertices = 0,
-                                            ._pad = 0,
+                                            .min_vertices = 0,
                                         };
                                         clamped_at[sk] = out_off;
                                     }
@@ -1431,7 +1431,7 @@ static NTSTATUS submit(void *p)
                                 mesh_run_k_end[run_k_first] = run_last_k + 1; \
                                 mesh_run_final[run_k_first] = run_final_rest; \
                             } else if (run_count > 0) { \
-                                for (u64 _ri = 0; _ri < run_count; _ri++) jobs[run_first_ji + _ri]._pad = 0; \
+                                for (u64 _ri = 0; _ri < run_count; _ri++) jobs[run_first_ji + _ri].min_vertices = 0; \
                             } \
                             run_count = 0; \
                         } while (0)
@@ -1459,12 +1459,12 @@ static NTSTATUS submit(void *p)
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
                                         .vertices = (uint32_t)(c[0] >= 4 ? c[8] : 0),
-                                        ._pad = 0,
+                                        .min_vertices = c[0] <= 1 ? primitive_vertices(c[8]) : 0,
                                     };
                                     if (pack) {
                                         jobs[ji - 1].widest = (uint32_t)(c[8] | (c[9] << 16));
                                         jobs[ji - 1].vertices = (uint32_t)c[10];
-                                        jobs[ji - 1]._pad = (uint32_t)(mesh_next + 1);
+                                        jobs[ji - 1].min_vertices = (uint32_t)(mesh_next + 1);
                                         binds[ji - 1] = scan_bind;
                                         if (c[4] == 1) {
                                             *(u64 *)((uint8_t *)scratch.contents + out_off - 16) = mesh_next;
@@ -1993,6 +1993,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
+                if (o[2] < primitive_vertices(o[0])) break;
                 render_dirty = 1;
                 GPROF_TAG(RPROF_DIRECT);
                 st_draw++;
@@ -2000,6 +2001,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
+                if (o[1] < primitive_vertices(o[0])) break;
                 render_dirty = 1;
                 GPROF_TAG(RPROF_DIRECT);
                 st_draw++;

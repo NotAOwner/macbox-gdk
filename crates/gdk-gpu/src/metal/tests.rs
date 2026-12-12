@@ -1019,6 +1019,9 @@ const DRAW_COLOUR_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-dr
 #[cfg(macbox_dxc_metal)]
 const DRAW_COLOUR_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-colour-ps.dxil"));
 
+#[cfg(macbox_dxc_metal)]
+const DRAW_COUNT_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-count-vs.dxil"));
+
 /// The GPU's indirect rectangle expansion against the CPU's
 /// (`primitive::expand_rects`, the reference for direct draws): 16
 /// rectangles in two records, the right angle at each corner in turn and
@@ -1686,6 +1689,175 @@ fn indirect_draws_run_their_records_up_to_the_count() {
     }
     m.release(w.handle);
     m.release(pipeline.handle);
+}
+
+/// Draws of fewer vertices than one triangle make nothing, on D3D12 as on
+/// Metal, but an Apple GPU can fault on one with millions of instances
+/// (seen from about 6M on an M4: kIOGPUCommandBufferCallbackErrorHang, and
+/// the command buffer's work is lost). Each such draw, direct or indirect,
+/// plain or indexed, with 2^24 instances, comes before a full-target
+/// triangle in one pass: it must leave no error and the triangle drawn.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn draws_of_no_whole_primitive_with_many_instances_are_skipped() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "draws_of_no_whole_primitive_with_many_instances_are_skipped";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    const TRIANGLE: u64 = 3;
+    const INSTANCES: u32 = 1 << 24;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    // Indices (all 0) at 0x100; a plain record at 0, an indexed one at 0x40.
+    let colour = [0.25f32, 0.5, 0.75, 1.0];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let errors_before = m.errors();
+    for vertices in [1u32, 2] {
+        for way in ["direct", "direct indexed", "indirect", "indirect indexed"] {
+            let words = memory.words();
+            words[..4].copy_from_slice(&[vertices, INSTANCES, 0, 0]);
+            words[0x40 / 4..0x40 / 4 + 5].copy_from_slice(&[vertices, INSTANCES, 0, 0, 0]);
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 8, height: 8, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let mut s = Stream::default();
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (8, 8), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 8, 8]]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            let index = (w.handle, 0x100);
+            match way {
+                "direct" => s.draw(TRIANGLE, 0, vertices, INSTANCES, 0),
+                "direct indexed" => s.draw_indexed(TRIANGLE, vertices, false, index, INSTANCES, 0, 0),
+                "indirect" => s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 0), 16, 1, None, 1 << 20),
+                _ => {
+                    let what = stream::Indirect::Indexed { primitive: TRIANGLE, wide: false, index };
+                    s.indirect(what, (w.handle, 0x40), 20, 1, None, 1 << 20);
+                }
+            }
+            s.draw(TRIANGLE, 0, 3, 1, 0);
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), errors_before, "{way}, {vertices} vertices: a command buffer ended in an error");
+            let mut pixels = vec![0u8; 8 * 8 * 4];
+            m.texture_region(target.handle, false, (8, 8), pixels.as_mut_ptr(), 32);
+            let want = [64u8, 128, 191, 255];
+            let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
+            assert_eq!(wrong, 0, "{way}, {vertices} vertices: {wrong} of 64 pixels are not the triangle's; the first is {:?}", &pixels[..4]);
+            m.release(target.handle);
+        }
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
+/// A draw of fewer vertices than one of its primitives runs no vertex
+/// program on Metal, and Metal runs none for the vertices past its last
+/// whole primitive either: skipping such draws leaves out no side effect
+/// Metal would make. vs_count counts its invocations in a root UAV; each
+/// topology is drawn with one vertex fewer than its primitive takes (none
+/// may run) and with exactly that many (one primitive an instance), direct
+/// or indirect, plain or indexed (indices 0, 1, 2), with 4 instances.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn draws_of_no_whole_primitive_run_no_vertex_program() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "draws_of_no_whole_primitive_run_no_vertex_program";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![
+            Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::Vertex },
+            Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel },
+        ],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_COUNT_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    const INSTANCES: u32 = 4;
+    // Records at 0 and 0x40, 16-bit indices at 0x100, the counter at 0x200.
+    const COUNTER: usize = 0x200;
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    memory.bytes()[0x100..0x106].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+    let counter = (w.gpu + COUNTER as u64).to_le_bytes();
+    // MTLPrimitiveTopologyClass, MTLPrimitiveType, the vertices one primitive takes.
+    let topologies = [(1u64, 0u64, 1u32, "points"), (2, 1, 2, "lines"), (2, 2, 2, "line strip"), (3, 3, 3, "triangles"), (3, 4, 3, "triangle strip")];
+    for (class, primitive, whole, label) in topologies {
+        let mut targets = RenderTargets { samples: 1, topology: class, ..Default::default() };
+        targets.colors[0] = RGBA8_UNORM;
+        targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+        let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+        for vertices in [whole - 1, whole] {
+            for way in ["direct", "direct indexed", "indirect", "indirect indexed"] {
+                let words = memory.words();
+                words[..4].copy_from_slice(&[vertices, INSTANCES, 0, 0]);
+                words[0x40 / 4..0x40 / 4 + 5].copy_from_slice(&[vertices, INSTANCES, 0, 0, 0]);
+                words[COUNTER / 4] = 0;
+                let target = m
+                    .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 8, height: 8, usage: 1 | 4, storage: 0, ..Default::default() })
+                    .expect("target");
+                let mut s = Stream::default();
+                let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+                s.pass(&[(attachment, [0.0; 4])], None, None, (8, 8), 1, 1);
+                s.render_pipeline(pipeline.handle, 0);
+                s.raster(0, 0, 0, [0.0; 3], 0);
+                s.viewports(&[[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]);
+                s.scissors(&[[0, 0, 8, 8]]);
+                s.args(stream::RenderStage::Vertex, (0, 0), &counter);
+                s.args(stream::RenderStage::Fragment, (0, 0), &[0; 16]);
+                let index = (w.handle, 0x100);
+                match way {
+                    "direct" => s.draw(primitive, 0, vertices, INSTANCES, 0),
+                    "direct indexed" => s.draw_indexed(primitive, vertices, false, index, INSTANCES, 0, 0),
+                    "indirect" => s.indirect(stream::Indirect::Draw { primitive }, (w.handle, 0), 16, 1, None, 1 << 20),
+                    _ => {
+                        let what = stream::Indirect::Indexed { primitive, wide: false, index };
+                        s.indirect(what, (w.handle, 0x40), 20, 1, None, 1 << 20);
+                    }
+                }
+                s.end_pass();
+                let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+                assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+                assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+                let want = if vertices < whole { 0 } else { whole * INSTANCES };
+                assert_eq!(memory.words()[COUNTER / 4], want, "{label}, {way}, {vertices} vertices: vertex program invocations");
+                m.release(target.handle);
+            }
+        }
+        m.release(pipeline.handle);
+    }
+    m.release(w.handle);
 }
 
 /// Indirect draws share a budget of 2^27 vertex instances a command buffer,

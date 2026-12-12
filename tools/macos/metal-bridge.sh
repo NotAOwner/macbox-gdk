@@ -5957,7 +5957,8 @@ struct mesh_icb_bind {
 };
 
 // The range is written on the GPU. Slots past its end are never executed.
-// MeshJob overlays clamp_job: mesh jobs do not use widest or vertices.
+// MeshJob overlays clamp_job: mesh jobs do not use widest, vertices or
+// min_vertices.
 static const char *MESH_ICB_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -6852,16 +6853,18 @@ static int direct_dispatch(const u64 *o, int mode)
 // (x up to `widest`) and 2^20 a dispatch, mesh dispatches one-dimensional
 // (x groups, one in y and z), and a budget of 2^27 vertex instances or
 // threads per command buffer past which records run empty. Records past
-// the count run empty too. The clamped records go to the command buffer's
-// scratch (a budget word first); indirect draws are clamped
+// the count run empty too, and so do draws of fewer vertices than one of
+// their primitives (`primitive_vertices`). The clamped records go to the
+// command buffer's scratch (a budget word first); indirect draws are clamped
 // before their render pass, so that nothing comes between its draws.
 static const char *CLAMP_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "static uint clamped(device const uint *a, device uint *d, uint kind, uint widest, uint vertices) {\n"
+    "static uint clamped(device const uint *a, device uint *d, uint kind, uint widest, uint vertices, uint min_vertices) {\n"
     "    if (kind <= 1 || kind >= 4) {\n"
     "        uint indexed = (kind == 1 || kind == 5) ? 1u : 0u;\n"
     "        uint count = min(a[0], 1u << 24);\n"
+    "        if (count < min_vertices) count = 0;\n"
     "        uint instances = min(a[1], (1u << 26) / max(count, 1u));\n"
     "        d[0] = count; d[1] = instances; d[2] = a[2]; d[3] = a[3]; d[4] = indexed ? a[4] : 0;\n"
     "        if (kind >= 4) {\n"
@@ -6883,7 +6886,7 @@ static const char *CLAMP_SOURCE =
     "struct ClampJob {\n"
     "    ulong in_gpu;\n"
     "    ulong count_gpu;\n"
-    "    uint out_off, kind, stride, records, counted, widest, vertices, _pad;\n"
+    "    uint out_off, kind, stride, records, counted, widest, vertices, min_vertices;\n"
     "};\n"
     "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
     "                        device uchar *dest_base [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],\n"
@@ -6903,7 +6906,7 @@ static const char *CLAMP_SOURCE =
     "        uint record = tile * 64 + lane;\n"
     "        device uint *d = dest + record * words;\n"
     "        uint cost = 0;\n"
-    "        if (record < walked) cost = clamped((device const uint *)(args + record * r.stride), d, r.kind, r.widest, r.vertices);\n"
+    "        if (record < walked) cost = clamped((device const uint *)(args + record * r.stride), d, r.kind, r.widest, r.vertices, r.min_vertices);\n"
     "        else if (record < r.records) {\n"
     "            for (uint j = 0; j < words; j++) d[j] = 0;\n"
     "        }\n"
@@ -7460,8 +7463,27 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
 struct clamp_job {
     u64 in_gpu;
     u64 count_gpu;
-    uint32_t out_off, kind, stride, records, counted, widest, vertices, _pad;
+    uint32_t out_off, kind, stride, records, counted, widest, vertices, min_vertices;
 };
+
+// The vertices one primitive of Metal primitive type `p` takes. A draw of
+// fewer makes nothing, as on D3D12, but Apple GPUs can fault on one with
+// millions of instances (kIOGPUCommandBufferCallbackErrorHang, losing the
+// command buffer), so such draws are skipped. Metal runs no vertex program
+// for such a draw either, so the skip leaves no side effect out.
+static uint32_t primitive_vertices(u64 p)
+{
+    switch (p) {
+    case MTLPrimitiveTypeLine:
+    case MTLPrimitiveTypeLineStrip:
+        return 2;
+    case MTLPrimitiveTypeTriangle:
+    case MTLPrimitiveTypeTriangleStrip:
+        return 3;
+    default:
+        return 1;
+    }
+}
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
 
 // The diagnostic owns its scratch until completion. A pooled buffer may
