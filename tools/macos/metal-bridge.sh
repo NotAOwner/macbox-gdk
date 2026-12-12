@@ -5652,6 +5652,14 @@ struct graphics_args {
     char err[256];
 };
 // One SIMD group per batch, preserving order across and within tiles.
+// Per-job mesh & fragment buffer bindings (GPU addresses) encoded into each
+// ICB slot when `inheritBuffers = NO`, allowing adjacent mesh draws with
+// distinct K_ARGS to share one `executeCommandsInBuffer:` call.
+struct mesh_icb_bind {
+    u64 m0, m1, m2;
+    u64 f0, f1, f2;
+};
+
 // The range is written on the GPU. Slots past its end are never executed.
 // MeshJob overlays clamp_job: mesh jobs do not use widest or vertices.
 static const char *MESH_ICB_SOURCE =
@@ -5662,25 +5670,37 @@ static const char *MESH_ICB_SOURCE =
     "    ulong input, count;\n"
     "    uint offset, kind, stride, records, counted, xy, z, first;\n"
     "};\n"
+    "struct MeshBind {\n"
+    "    ulong m0, m1, m2, f0, f1, f2;\n"
+    "};\n"
     "kernel void encode_mesh(device const MeshJob *jobs [[buffer(0)]],\n"
     "                        device uchar *base [[buffer(1)]],\n"
     "                        constant Commands &commands [[buffer(2)]],\n"
     "                        constant uint &single [[buffer(3)]],\n"
+    "                        device const MeshBind *binds [[buffer(4)]],\n"
     "                        uint tid [[thread_position_in_grid]],\n"
     "                        uint lane [[thread_index_in_simdgroup]]) {\n"
-    "    MeshJob r = jobs[single ? tid : tid / 32];\n"
+    "    uint ji = single ? tid : tid / 32;\n"
+    "    MeshJob r = jobs[ji];\n"
     "    if (r.kind != 3 || !r.first) return;\n"
     "    uint start = r.first - 1, n = 0;\n"
     "    device const uint *xyz = (device const uint *)(base + r.offset);\n"
     "    uint3 threads = uint3(r.xy & 65535u, r.xy >> 16, r.z);\n"
-    // When every eligible job has one record, use a lane per job. Keep
-    // separate ranges because consecutive calls can have distinct bindings.
+    "    MeshBind b = binds[ji];\n"
     "    if (r.records == 1) {\n"
     "        if (!single && lane) return;\n"
     "        uint x = xyz[0];\n"
     "        render_command cmd(commands.list, start);\n"
     "        cmd.reset();\n"
-    "        if (x) cmd.draw_mesh_threadgroups(uint3(x, 1, 1), uint3(1), threads);\n"
+    "        if (x) {\n"
+    "            if (b.m0) cmd.set_mesh_buffer((device const void *)b.m0, 0);\n"
+    "            if (b.m1) cmd.set_mesh_buffer((device const void *)b.m1, 1);\n"
+    "            if (b.m2) cmd.set_mesh_buffer((device const void *)b.m2, 2);\n"
+    "            if (b.f0) cmd.set_fragment_buffer((device const void *)b.f0, 0);\n"
+    "            if (b.f1) cmd.set_fragment_buffer((device const void *)b.f1, 1);\n"
+    "            if (b.f2) cmd.set_fragment_buffer((device const void *)b.f2, 2);\n"
+    "            cmd.draw_mesh_threadgroups(uint3(x, 1, 1), uint3(1), threads);\n"
+    "        }\n"
     "        return;\n"
     "    }\n"
     "    for (uint i = 0; i < r.records; i += 32) {\n"
@@ -5690,6 +5710,12 @@ static const char *MESH_ICB_SOURCE =
     "        if (live) {\n"
     "            render_command cmd(commands.list, start + n + pos);\n"
     "            cmd.reset();\n"
+    "            if (b.m0) cmd.set_mesh_buffer((device const void *)b.m0, 0);\n"
+    "            if (b.m1) cmd.set_mesh_buffer((device const void *)b.m1, 1);\n"
+    "            if (b.m2) cmd.set_mesh_buffer((device const void *)b.m2, 2);\n"
+    "            if (b.f0) cmd.set_fragment_buffer((device const void *)b.f0, 0);\n"
+    "            if (b.f1) cmd.set_fragment_buffer((device const void *)b.f1, 1);\n"
+    "            if (b.f2) cmd.set_fragment_buffer((device const void *)b.f2, 2);\n"
     "            cmd.draw_mesh_threadgroups(uint3(x, 1, 1), uint3(1), threads);\n"
     "        }\n"
     "        n += simd_sum(live);\n"
@@ -5697,13 +5723,24 @@ static const char *MESH_ICB_SOURCE =
     "    if (lane == 0) *(device uint2 *)(base + r.offset - 16) = uint2(start, n);\n"
     "}\n";
 
+static u64 mesh_icb_min_batch(void)
+{
+    static u64 min_batch = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("MACBOX_METAL_MESH_ICB");
+        int n = v ? atoi(v) : 0;
+        min_batch = n >= 2 ? (u64)n : (n == 1 ? 2ull : 0ull);
+    });
+    return min_batch;
+}
+
 static id<MTLComputePipelineState> mesh_icb_pipeline(void)
 {
     static dispatch_once_t once;
     static id<MTLComputePipelineState> pipeline;
     dispatch_once(&once, ^{
-        const char *v = getenv("MACBOX_METAL_MESH_ICB");
-        if (!v || atoi(v) != 1) return;
+        if (!mesh_icb_min_batch()) return;
         if (![device supportsFamily:MTLGPUFamilyApple7] || device.argumentBuffersSupport != MTLArgumentBuffersTier2) {
             fprintf(stderr, "macbox_metal: mesh ICB unavailable on this device\n");
             return;
@@ -5740,7 +5777,9 @@ static id<MTLIndirectCommandBuffer> mesh_icb_for_slot(int slot, u64 records)
         MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
         desc.commandTypes = MTLIndirectCommandTypeDrawMeshThreadgroups;
         desc.inheritPipelineState = YES;
-        desc.inheritBuffers = YES;
+        desc.inheritBuffers = NO;
+        desc.maxMeshBufferBindCount = 3;
+        desc.maxFragmentBufferBindCount = 3;
         id<MTLIndirectCommandBuffer> icb = [device newIndirectCommandBufferWithDescriptor:desc
             maxCommandCount:want options:MTLResourceStorageModePrivate];
         if (!icb) return nil;

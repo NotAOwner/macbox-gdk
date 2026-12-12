@@ -116,7 +116,7 @@ static NTSTATUS submit(void *p)
         }
         NSMutableArray *cb_retain = nil;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
-        int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0}, err_cenc_used = 0;
+        int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0}, err_cenc_used = 0, render_used_tlab = 0;
         MTLPixelFormat packed_color_target = MTLPixelFormatInvalid;
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
@@ -307,7 +307,7 @@ static NTSTATUS submit(void *p)
         } while (0)
         struct metal_barrier_batch rbar_clean = {0};
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; if (compute) err_cenc_used = 1; } while (0)
-#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
+#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); render_used_tlab = 0; cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rbar_clean.count = 0; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
 #define FLUSH_TYPED_READ_INVAL(hdr) do { \
             if (__builtin_expect(typed_read_inval_pending, 0) && compute \
@@ -455,7 +455,8 @@ static NTSTATUS submit(void *p)
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
-                tlab_bytes += (w[i + 3] + 15) & ~15ull;
+                u64 arg_b = (w[i + 3] + 15) & ~15ull;
+                tlab_bytes += mesh_pack ? (arg_b * 2) : arg_b;
             } else if (k == K_INDIRECT && l == 17) {
                 indirect++;
                 u64 rec_bytes = clamp_record_bytes(w[i + 1]);
@@ -463,6 +464,7 @@ static NTSTATUS submit(void *p)
                 if (direct_dispatch(w + i + 1, direct_ind_c)) direct_bytes += need;
                 else {
                     scratch_bytes += need;
+                    if (mesh_pack) scratch_bytes += sizeof(struct mesh_icb_bind);
                     if (w[i + 1] == 2) clamp_compute = 1;
                     if (w[i + 1] == 3) has_mesh_jobs = 1;
                     if (mesh_pack && mesh_icb_job(w + i + 1)) {
@@ -547,6 +549,7 @@ static NTSTATUS submit(void *p)
         }
         id<MTLIndirectCommandBuffer> mesh_icb = scratch && clamped_at && scratch_bytes <= UINT32_MAX
             ? mesh_icb_for_slot(scratch_slot, mesh_capacity) : nil;
+        u64 mesh_min_batch = mesh_icb ? mesh_icb_min_batch() : 0;
         if (mesh_icb) {
             MTLResourceID rid = mesh_icb.gpuResourceID;
             memcpy((uint8_t *)scratch.contents + 8, &rid, sizeof(rid));
@@ -555,7 +558,7 @@ static NTSTATUS submit(void *p)
         static __strong id<MTLBuffer> tlab_buf[32];
         id<MTLBuffer> tlab = nil;
         uint8_t *tlab_ptr = NULL;
-        u64 tlab_cap = 0, tlab_used = 0;
+        u64 tlab_cap = 0, tlab_used = 0, tlab_gpu = 0;
         int tlab_slot = -1;
         if (tlab_bytes) {
             tlab_slot = scratch_best_fit(tlab_buf, tlab_serial, 32, tlab_bytes, done_serial);
@@ -577,7 +580,19 @@ static NTSTATUS submit(void *p)
             if (tlab) {
                 tlab_ptr = (uint8_t *)tlab.contents;
                 tlab_cap = tlab.length;
+                tlab_gpu = tlab.gpuAddress;
             }
+        }
+        struct mesh_run_restore { u64 m0_h, m1_h, m2_off, f0_h, f1_h, f2_off; uint8_t m2_set, f2_set; };
+        u64 *mesh_run_len = NULL, *mesh_run_end = NULL, *mesh_run_k_end = NULL;
+        struct mesh_run_restore *mesh_run_final = NULL;
+        if (mesh_icb && (!tlab || !tlab_ptr)) mesh_icb = nil;
+        if (mesh_icb && indirect) {
+            mesh_run_len = calloc(indirect, sizeof(u64));
+            mesh_run_end = calloc(indirect, sizeof(u64));
+            mesh_run_k_end = calloc(indirect, sizeof(u64));
+            mesh_run_final = calloc(indirect, sizeof(struct mesh_run_restore));
+            if (!mesh_run_len || !mesh_run_end || !mesh_run_k_end || !mesh_run_final) mesh_icb = nil;
         }
         u64 at = 0, render_scan_end = 0;
         int ok = 1;
@@ -860,21 +875,54 @@ static NTSTATUS submit(void *p)
                     for (u64 r = 0; r < records; r++)
                         fn_r_ind_idraw(render, sel_r_ind_idraw, prim, itype, ibuf, ioff, scratch, (NSUInteger)(off + 20 * r));
                 } else {
+                    if (mesh_icb && mesh_run_len && records == 1 && mesh_run_len[k] >= mesh_min_batch) {
+                        u64 run_len = mesh_run_len[k];
+                        u64 index = *(const u64 *)((const uint8_t *)scratch.contents + off - 16);
+                        if (!render_used_tlab && tlab) {
+                            [render useResource:tlab usage:MTLResourceUsageRead stages:MTLRenderStageMesh | MTLRenderStageFragment];
+                            render_used_tlab = 1;
+                        }
+                        [render executeCommandsInBuffer:mesh_icb withRange:NSMakeRange(index, run_len)];
+                        // executeCommandsInBuffer with inheritBuffers=NO leaves stage
+                        // buffer bindings undefined; restore the final draw's state.
+                        struct mesh_run_restore fin = mesh_run_final[k];
+                        if (fin.m0_h) { fn_r_mbuf(render, sel_r_mbuf, OBJ(fin.m0_h), 0, 0); cur_rh[2][0] = fin.m0_h; } else cur_rh[2][0] = 0;
+                        if (fin.m1_h) { fn_r_mbuf(render, sel_r_mbuf, OBJ(fin.m1_h), 0, 1); cur_rh[2][1] = fin.m1_h; } else cur_rh[2][1] = 0;
+                        if (fin.m2_set) { fn_r_mbuf(render, sel_r_mbuf, tlab, (NSUInteger)fin.m2_off, 2); cur_rtlab[2] = 1; } else cur_rtlab[2] = 0;
+                        if (fin.f0_h) { fn_r_fbuf(render, sel_r_fbuf, OBJ(fin.f0_h), 0, 0); cur_rh[1][0] = fin.f0_h; } else cur_rh[1][0] = 0;
+                        if (fin.f1_h) { fn_r_fbuf(render, sel_r_fbuf, OBJ(fin.f1_h), 0, 1); cur_rh[1][1] = fin.f1_h; } else cur_rh[1][1] = 0;
+                        if (fin.f2_set) { fn_r_fbuf(render, sel_r_fbuf, tlab, (NSUInteger)fin.f2_off, 2); cur_rtlab[1] = 1; } else cur_rtlab[1] = 0;
+                        static dispatch_once_t noted_icb;
+                        dispatch_once(&noted_icb, ^{ fprintf(stderr, "macbox_metal: executing compacted mesh commands\n"); });
+                        st_imesh += run_len;
+                        st_mesh_calls += run_len;
+                        st_mesh_single += run_len;
+                        st_icb_slots += run_len;
+                        st_icb_batches++;
+                        indirect_seen = mesh_run_k_end[k];
+                        at = mesh_run_end[k] - len;
+                        rect_expanded_next = 0;
+                        break;
+                    }
                     st_imesh += records;
                     st_mesh_calls++;
                     st_mesh_single += records == 1;
-                    if (mesh_icb && mesh_icb_job(o) && cur_rpipe &&
+                    if (mesh_icb && records > 1 && mesh_icb_job(o) && cur_rpipe &&
                         [(id<MTLRenderPipelineState>)OBJ(cur_rpipe) supportIndirectCommandBuffers]) {
-                        if (records == 1) {
-                            // CPU-written index only. An empty draw resets this
-                            // slot on the GPU, so no dynamic range is needed.
-                            u64 index = *(const u64 *)((const uint8_t *)scratch.contents + off - 16);
-                            [render executeCommandsInBuffer:mesh_icb withRange:NSMakeRange(index, 1)];
-                        } else {
-                            [render executeCommandsInBuffer:mesh_icb indirectBuffer:scratch indirectBufferOffset:off - 16];
+                        if (!render_used_tlab && tlab) {
+                            [render useResource:tlab usage:MTLResourceUsageRead stages:MTLRenderStageMesh | MTLRenderStageFragment];
+                            render_used_tlab = 1;
                         }
-                        static dispatch_once_t noted_icb;
-                        dispatch_once(&noted_icb, ^{ fprintf(stderr, "macbox_metal: executing compacted mesh commands\n"); });
+                        [render executeCommandsInBuffer:mesh_icb indirectBuffer:scratch indirectBufferOffset:off - 16];
+                        struct mesh_run_restore fin = mesh_run_final[k];
+                        if (fin.m0_h) { fn_r_mbuf(render, sel_r_mbuf, OBJ(fin.m0_h), 0, 0); cur_rh[2][0] = fin.m0_h; } else cur_rh[2][0] = 0;
+                        if (fin.m1_h) { fn_r_mbuf(render, sel_r_mbuf, OBJ(fin.m1_h), 0, 1); cur_rh[2][1] = fin.m1_h; } else cur_rh[2][1] = 0;
+                        if (fin.m2_set) { fn_r_mbuf(render, sel_r_mbuf, tlab, (NSUInteger)fin.m2_off, 2); cur_rtlab[2] = 1; } else cur_rtlab[2] = 0;
+                        if (fin.f0_h) { fn_r_fbuf(render, sel_r_fbuf, OBJ(fin.f0_h), 0, 0); cur_rh[1][0] = fin.f0_h; } else cur_rh[1][0] = 0;
+                        if (fin.f1_h) { fn_r_fbuf(render, sel_r_fbuf, OBJ(fin.f1_h), 0, 1); cur_rh[1][1] = fin.f1_h; } else cur_rh[1][1] = 0;
+                        if (fin.f2_set) { fn_r_fbuf(render, sel_r_fbuf, tlab, (NSUInteger)fin.f2_off, 2); cur_rtlab[1] = 1; } else cur_rtlab[1] = 0;
+                        static dispatch_once_t noted_icb_multi;
+                        dispatch_once(&noted_icb_multi, ^{ fprintf(stderr, "macbox_metal: executing compacted mesh commands\n"); });
                         st_icb_slots += records;
                         st_icb_batches++;
                         rect_expanded_next = 0;
@@ -1296,8 +1344,33 @@ static NTSTATUS submit(void *p)
                         u64 jobs_off = scratch_used;
                         scratch_used += n_jobs * sizeof(struct clamp_job);
                         struct clamp_job *jobs = (struct clamp_job *)((uint8_t *)scratch.contents + jobs_off);
+                        u64 binds_off = scratch_used;
+                        struct mesh_icb_bind *binds = NULL;
+                        if (mesh_icb) {
+                            scratch_used += n_jobs * sizeof(struct mesh_icb_bind);
+                            binds = (struct mesh_icb_bind *)((uint8_t *)scratch.contents + binds_off);
+                            memset(binds, 0, n_jobs * sizeof(struct mesh_icb_bind));
+                        }
                         u64 ji = 0, mesh_begin = mesh_next;
                         uint32_t single = 1;
+                        // Track render-pass pipeline and K_ARGS bindings for adjacent mesh draw batching.
+                        u64 scan_rpipe = 0, scan_rdstate = ~0ull;
+                        int scan_rpipe_icb = 0;
+                        struct mesh_icb_bind scan_bind = {0};
+                        struct mesh_run_restore scan_rest = {0};
+                        u64 run_count = 0, run_k_first = 0, run_first_ji = 0, run_last_end = 0, run_last_k = 0;
+                        struct mesh_run_restore run_final_rest = {0};
+#define FLUSH_MESH_RUN() do { \
+                            if (mesh_icb && run_count > 0 && run_count >= mesh_min_batch) { \
+                                mesh_run_len[run_k_first] = run_count; \
+                                mesh_run_end[run_k_first] = run_last_end; \
+                                mesh_run_k_end[run_k_first] = run_last_k + 1; \
+                                mesh_run_final[run_k_first] = run_final_rest; \
+                            } else if (run_count > 0) { \
+                                for (u64 _ri = 0; _ri < run_count; _ri++) jobs[run_first_ji + _ri]._pad = 0; \
+                            } \
+                            run_count = 0; \
+                        } while (0)
                         for (u64 i = at + len, k = indirect_seen; i < a->words && ji < n_jobs;) {
                             u64 h = w[i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
                             if (l == 0) break;
@@ -1305,7 +1378,7 @@ static NTSTATUS submit(void *p)
                                 if (w[i + 1] == 2) break;
                                 const u64 *c = w + i + 1;
                                 if (!clamped_at[k] && c[4] && c[1]) {
-                                    int pack = mesh_icb && mesh_icb_job(c);
+                                    int pack = mesh_icb && mesh_icb_job(c) && scan_rpipe && scan_rpipe_icb;
                                     if (pack) scratch_used += 16;
                                     u64 rec_bytes = clamp_record_bytes(c[0]);
                                     u64 out_off = scratch_used;
@@ -1328,27 +1401,88 @@ static NTSTATUS submit(void *p)
                                         jobs[ji - 1].widest = (uint32_t)(c[8] | (c[9] << 16));
                                         jobs[ji - 1].vertices = (uint32_t)c[10];
                                         jobs[ji - 1]._pad = (uint32_t)(mesh_next + 1);
-                                        if (c[4] == 1)
+                                        binds[ji - 1] = scan_bind;
+                                        if (c[4] == 1) {
                                             *(u64 *)((uint8_t *)scratch.contents + out_off - 16) = mesh_next;
+                                            if (run_count == 0) {
+                                                run_k_first = k;
+                                                run_first_ji = ji - 1;
+                                            }
+                                            run_count++;
+                                            run_last_end = i + l;
+                                            run_last_k = k;
+                                            run_final_rest = scan_rest;
+                                        } else {
+                                            FLUSH_MESH_RUN();
+                                            mesh_run_final[k] = scan_rest;
+                                            single = 0;
+                                        }
                                         mesh_next += c[4];
-                                        if (c[4] != 1) single = 0;
+                                    } else {
+                                        FLUSH_MESH_RUN();
                                     }
                                     clamped_at[k] = out_off;
+                                } else {
+                                    FLUSH_MESH_RUN();
                                 }
                                 k++;
-                            } else if (sk == K_PASS || sk == K_END_PASS || sk == K_RENDER_PIPELINE
-                                       || sk == K_RASTER || sk == K_VIEWPORTS || sk == K_SCISSORS
-                                       || sk == K_BLEND_COLOR || sk == K_STENCIL_REF || sk == K_ARGS
+                            } else if (sk == K_ARGS && l == 6) {
+                                if (mesh_icb) {
+                                    const u64 *ao = w + i + 1;
+                                    if (ao[0] == 1 || ao[0] == 2) {
+                                        const void *ab = (const void *)(uintptr_t)ao[1];
+                                        u64 toff = 0;
+                                        int copied = 0;
+                                        if (ao[2] && tlab_used + ao[2] <= tlab_cap) {
+                                            toff = tlab_used;
+                                            memcpy(tlab_ptr + toff, ab, ao[2]);
+                                            tlab_used += (ao[2] + 15) & ~15ull;
+                                            copied = 1;
+                                        }
+                                        if (ao[0] == 2) {
+                                            if (ao[3]) { scan_bind.m0 = ((id<MTLBuffer>)OBJ(ao[3])).gpuAddress; scan_rest.m0_h = ao[3]; }
+                                            if (ao[4]) { scan_bind.m1 = ((id<MTLBuffer>)OBJ(ao[4])).gpuAddress; scan_rest.m1_h = ao[4]; }
+                                            if (copied) { scan_bind.m2 = tlab_gpu + toff; scan_rest.m2_off = toff; scan_rest.m2_set = 1; }
+                                            else if (ao[2]) { FLUSH_MESH_RUN(); scan_bind.m2 = 0; scan_rest.m2_set = 0; }
+                                        } else {
+                                            if (ao[3]) { scan_bind.f0 = ((id<MTLBuffer>)OBJ(ao[3])).gpuAddress; scan_rest.f0_h = ao[3]; }
+                                            if (ao[4]) { scan_bind.f1 = ((id<MTLBuffer>)OBJ(ao[4])).gpuAddress; scan_rest.f1_h = ao[4]; }
+                                            if (copied) { scan_bind.f2 = tlab_gpu + toff; scan_rest.f2_off = toff; scan_rest.f2_set = 1; }
+                                            else if (ao[2]) { FLUSH_MESH_RUN(); scan_bind.f2 = 0; scan_rest.f2_set = 0; }
+                                        }
+                                    } else {
+                                        FLUSH_MESH_RUN();
+                                    }
+                                }
+                            } else if (sk == K_RENDER_PIPELINE && l == 3) {
+                                if (mesh_icb) {
+                                    const u64 *po = w + i + 1;
+                                    if (po[0] != scan_rpipe || po[1] != scan_rdstate) {
+                                        FLUSH_MESH_RUN();
+                                        scan_rpipe = po[0];
+                                        scan_rdstate = po[1];
+                                        scan_rpipe_icb = scan_rpipe && [(id<MTLRenderPipelineState>)OBJ(scan_rpipe) supportIndirectCommandBuffers];
+                                    }
+                                }
+                            } else if (sk == K_PASS || sk == K_END_PASS) {
+                                FLUSH_MESH_RUN();
+                                scan_rpipe = 0; scan_rdstate = ~0ull; scan_rpipe_icb = 0;
+                                memset(&scan_bind, 0, sizeof(scan_bind));
+                                memset(&scan_rest, 0, sizeof(scan_rest));
+                            } else if (sk == K_RASTER || sk == K_VIEWPORTS || sk == K_SCISSORS
+                                       || sk == K_BLEND_COLOR || sk == K_STENCIL_REF
                                        || sk == K_DRAW || sk == K_DRAW_INDEXED || sk == K_VERTEX_BUFFERS
                                        || sk == K_DRAW_GEOMETRY || sk == K_DRAW_MESH
                                        || sk == K_EXPAND_RECTS_INDIRECT
                                        || (sk == K_BARRIER && (h & K_BARRIER_NO_IND) != 0)) {
-                                // Keep scanning the same render-pass region.
+                                FLUSH_MESH_RUN();
                             } else {
                                 break;
                             }
                             i += l;
                         }
+                        FLUSH_MESH_RUN();
+#undef FLUSH_MESH_RUN
                         ERR_AUX_COMPUTE("aux:clamp-r");
                         COMPUTE
                         if (compute_dirty & 4) {
@@ -1370,6 +1504,7 @@ static NTSTATUS submit(void *p)
                             [compute setBuffer:scratch offset:8 atIndex:2];
                             [compute useResource:mesh_icb usage:MTLResourceUsageWrite];
                             [compute setBytes:&single length:sizeof(single) atIndex:3];
+                            [compute setBuffer:scratch offset:binds_off atIndex:4];
                             [compute dispatchThreads:MTLSizeMake(single ? ji : ji * 32, 1, 1)
                                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                         }
@@ -3263,6 +3398,10 @@ static NTSTATUS submit(void *p)
         END_RENDER
         free(clamped_at); clamped_at = NULL;
         free(rect_offs); rect_offs = NULL;
+        free(mesh_run_len); mesh_run_len = NULL;
+        free(mesh_run_end); mesh_run_end = NULL;
+        free(mesh_run_k_end); mesh_run_k_end = NULL;
+        free(mesh_run_final); mesh_run_final = NULL;
 #undef GPROF_SPLIT_COMPUTE
 #undef ERR_AUX_COMPUTE
 #undef GPROF_DISP

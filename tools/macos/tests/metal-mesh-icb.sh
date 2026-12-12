@@ -11,7 +11,7 @@ trap 'rm -rf "$tmp"' EXIT
 typedef uint64_t u64;
 static id<MTLDevice> device;
 SRC
-    sed -n '/^static const char \*MESH_ICB_SOURCE =/,/^    "}\\n";/p; /^static id<MTLComputePipelineState> mesh_icb_pipeline(/,/^}/p; /^static int mesh_icb_job(/,/^}/p; /^static id<MTLIndirectCommandBuffer> mesh_icb_for_slot(/,/^}/p; /^struct clamp_job {/,/^};/p' "$root/metal-bridge.sh"
+    sed -n '/^struct mesh_icb_bind {/,/^};/p; /^static const char \*MESH_ICB_SOURCE =/,/^    "}\\n";/p; /^static u64 mesh_icb_min_batch(/,/^}/p; /^static id<MTLComputePipelineState> mesh_icb_pipeline(/,/^}/p; /^static int mesh_icb_job(/,/^}/p; /^static id<MTLIndirectCommandBuffer> mesh_icb_for_slot(/,/^}/p; /^struct clamp_job {/,/^};/p' "$root/metal-bridge.sh"
     cat <<'SRC'
 int main(void) {
     @autoreleasepool {
@@ -37,6 +37,8 @@ int main(void) {
             MTLResourceID rid = icb.gpuResourceID;
             memcpy(base + 8, &rid, sizeof(rid));
             struct clamp_job *jobs = (void *)(base + 16);
+            struct mesh_icb_bind *binds = (void *)(base + 16 + 3 * sizeof(struct clamp_job));
+            memset(binds, 0, 3 * sizeof(struct mesh_icb_bind));
             uint32_t single = step % 2;
             unsigned expected[3] = {0};
             for (unsigned j = 0; j < 3; j++) {
@@ -60,6 +62,7 @@ int main(void) {
             [c setBuffer:buf offset:8 atIndex:2];
             [c useResource:icb usage:MTLResourceUsageWrite];
             [c setBytes:&single length:sizeof(single) atIndex:3];
+            [c setBuffer:buf offset:16 + 3 * sizeof(struct clamp_job) atIndex:4];
             [c dispatchThreads:MTLSizeMake(single ? 3 : 96, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             [c endEncoding];
             [cb commit];
