@@ -256,6 +256,8 @@ d MACBOX_INPUT_LATCH 1
 d MACBOX_INPUT_REFOCUS 1
 d MACBOX_KEYMAP pc
 d MACBOX_TEXTURE_BACK 1
+d MACBOX_METAL_OPT_CB_STORES 1
+d MACBOX_METAL_BUFFER_CACHE 1
 # Decommit freed mimalloc arenas promptly under Wine so multi-thread bursts
 # (shader translation, descriptor sync, streaming) do not retain gigabytes of
 # cold swapped-out Untagged segments over long sessions.

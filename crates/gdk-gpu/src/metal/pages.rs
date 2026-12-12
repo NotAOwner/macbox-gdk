@@ -622,6 +622,45 @@ pub(crate) fn exposed_or_covered_ids(ids: &[u32]) -> std::collections::HashSet<u
     out
 }
 
+/// Returns the subset of wrap `ids` that are explicitly exposed in a GPU page
+/// table (or missing from `OWNERS`), ignoring proactive `MIN_PROACTIVE_WRAP`
+/// coverage so idle cold wraps can be two-phase uncovered before unresidency.
+pub(crate) fn exposed_ids(ids: &[u32]) -> std::collections::HashSet<u32> {
+    let mut out = std::collections::HashSet::new();
+    if ids.is_empty() {
+        return out;
+    }
+    let o = owners();
+    for &id in ids {
+        let keep = match o.ids.get(id as usize).copied().flatten() {
+            Some(n) => n.exposed,
+            None => true,
+        };
+        if keep {
+            out.insert(id);
+        }
+    }
+    out
+}
+
+/// Removes proactive coverage from wrap `id` if it was only proactively
+/// covered (`covered && !exposed`). Returns `true` if coverage was removed
+/// (caller must wait for in-flight GPU work to finish before unresidency), or
+/// `false` if already uncovered or explicitly exposed.
+pub(crate) fn uncover_proactive_if_unexposed(id: u32) -> bool {
+    let mut o = owners();
+    let Some(Some(mut n)) = o.ids.get(id as usize).copied() else {
+        return false;
+    };
+    if !n.covered || n.exposed {
+        return false;
+    }
+    n.covered = false;
+    o.ids[id as usize] = Some(n);
+    o.cover(n.va, n.len, -1);
+    true
+}
+
 /// Atomically unmaps wrap `id` (`len` bytes at `va`) ONLY if it is still live
 /// and has neither been exposed in a GPU page table nor proactively covered.
 ///

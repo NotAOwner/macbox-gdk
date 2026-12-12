@@ -2054,10 +2054,12 @@ fn cold_unresident_pass(frame: u64) {
     if raw_candidates.is_empty() {
         return;
     }
-    // Filter out wraps exposed/covered in GPU page tables, referenced by live
+    // Filter out wraps explicitly exposed in GPU page tables, referenced by live
     // descriptor slots, or pinned in in-flight / cached segments outside `WRAPS`.
+    // Wraps that were only proactively covered (`MIN_PROACTIVE_WRAP`) are
+    // uncovered first and retired once in-flight GPU work completes.
     let page_ids: Vec<u32> = raw_candidates.iter().filter_map(|c| c.4).collect();
-    let exposed = super::pages::exposed_or_covered_ids(&page_ids);
+    let exposed = super::pages::exposed_ids(&page_ids);
     let eligible: Vec<(usize, usize, Handle, Option<u32>)> = {
         let pin_state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         raw_candidates
@@ -2074,12 +2076,14 @@ fn cold_unresident_pass(frame: u64) {
         return;
     }
     let mut added = 0usize;
+    let mut uncovered = 0usize;
     let (out_len, out_bytes) = {
         // Re-verify under `WRAPS.read()` so `unwrap` cannot concurrently bury `h`
         // and concurrent pointer-page learning cannot expose a page-table wrap.
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         let recheck_ids: Vec<u32> = eligible.iter().filter_map(|e| e.3).collect();
-        let recheck_exposed = super::pages::exposed_or_covered_ids(&recheck_ids);
+        let recheck_exposed = super::pages::exposed_ids(&recheck_ids);
+        let recheck_covered = super::pages::exposed_or_covered_ids(&recheck_ids);
         let pin_state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = COLD_OUT.lock().unwrap_or_else(|e| e.into_inner());
         let out = guard.get_or_insert_with(std::collections::HashMap::new);
@@ -2091,7 +2095,21 @@ fn cold_unresident_pass(frame: u64) {
                         && !w.is_lazy()
                         && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= u64::from(COLD_FRAMES)
                 });
-            if still_cold && out.insert(h, len).is_none() {
+            if !still_cold {
+                continue;
+            }
+            if let Some(id) = pid
+                && recheck_covered.contains(&id)
+            {
+                // Phase 1: remove proactive page-table coverage now; next pass
+                // (60 frames later, well after all in-flight GPU work finishes)
+                // will unresident + MADV_PAGEOUT it safely.
+                if super::pages::uncover_proactive_if_unexposed(id) {
+                    uncovered += 1;
+                }
+                continue;
+            }
+            if out.insert(h, len).is_none() {
                 COLD_OUT_COUNT.fetch_add(1, Ordering::Release);
                 m.set_resident(h, false);
                 added += 1;
@@ -2101,10 +2119,11 @@ fn cold_unresident_pass(frame: u64) {
     };
     static BACK_SEEN: AtomicU64 = AtomicU64::new(0);
     let back = COLD_BACK.load(Ordering::Relaxed);
-    if added > 0 || BACK_SEEN.swap(back, Ordering::Relaxed) != back {
+    if added > 0 || uncovered > 0 || BACK_SEEN.swap(back, Ordering::Relaxed) != back {
         tracing::info!(
             out = out_len,
             out_mib = out_bytes >> 20,
+            uncovered,
             back,
             "metal: cold title wraps out of the residency set"
         );
