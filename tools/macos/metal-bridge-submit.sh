@@ -17,6 +17,49 @@ static inline void mfx_note_gpu_time(id<MTLCommandBuffer> done, int st_on, id<MT
     }
 }
 
+// Only look through commands that stay in the current render encoder.
+static u64 direct_render_end(const u64 *w, u64 words, u64 at)
+{
+    for (; at < words;) {
+        u64 h = w[at], len = (h >> 16) & 0xffff;
+        if (!len || len > words - at) break;
+        if (h == (K_END_PASS | (1ull << 16))) return at;
+        switch (h & 0xffff) {
+        case K_RENDER_PIPELINE: case K_RASTER: case K_VIEWPORTS: case K_SCISSORS:
+        case K_BLEND_COLOR: case K_STENCIL_REF: case K_ARGS: case K_VERTEX_BUFFERS:
+        case K_DRAW: case K_DRAW_INDEXED: case K_DRAW_GEOMETRY: case K_DRAW_MESH:
+            at += len;
+            break;
+        default:
+            return words;
+        }
+    }
+    return words;
+}
+
+// A whole clear of the exact same sole color attachment kills the first
+// store. No intervening commands, partial clears, alias guesses, or changes
+// to depth/stencil. A possible separate encoder before that clear is a veto.
+static int adjacent_clear_kills_color_store(const u64 *o, const u64 *w, u64 words,
+                                           u64 first_body, u64 prepass_limit)
+{
+    if (!o[0] || o[1] || o[2] > 2 || o[40] || o[44] || o[50] > 1 || o[51] > 1) return 0;
+    u64 end = direct_render_end(w, words, first_body);
+    if (words - end < 55) return 0;
+    u64 next = end + 1;
+    if (next >= prepass_limit || w[next] != (K_PASS | (53ull << 16))) return 0;
+    const u64 *n = w + next + 1;
+    if (n[0] != o[0] || n[1] || n[2] != 1 || n[40] || n[44]
+        || memcmp(o + 48, n + 48, 4 * sizeof(u64))) return 0;
+    for (int i = 1; i < 8; i++)
+        if (o[5 * i] || n[5 * i]) return 0;
+    u64 next_body = next + 53;
+    u64 next_end = direct_render_end(w, words, next_body);
+    if (next_end == words) return 0;
+    // Do not reason about an empty clear folded forward into a third pass.
+    return next_end != next_body || next_end + 1 == words || (w[next_end + 1] & 0xffff) != K_PASS;
+}
+
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
@@ -175,6 +218,11 @@ static NTSTATUS submit(void *p)
         if (merge_passes < 0) {
             const char *v = getenv("MACBOX_METAL_MERGE_PASSES");
             merge_passes = (!v || strcmp(v, "0") != 0);
+        }
+        static int opt_cb_stores = -1;
+        if (opt_cb_stores < 0) {
+            const char *v = getenv("MACBOX_METAL_OPT_CB_STORES");
+            opt_cb_stores = v && strcmp(v, "1") == 0;
         }
         u64 cur_pass_o[52];
         int has_cur_pass = 0, skip_next_pass = 0;
@@ -1609,6 +1657,12 @@ static NTSTATUS submit(void *p)
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
                 int has_color_att = 0;
+                // If a next-pass clamp could hoist GPU reads ahead of its
+                // clear, do not drop the store. A scanned region has already
+                // emitted its clamps before this encoder.
+                int drop_color_store = opt_cb_stores
+                    && adjacent_clear_kills_color_store(o, w, a->words, at + len,
+                                                       clamped_at && scratch ? render_scan_end : a->words);
                 for (int i = 0; i < 8; i++) {
                     const u64 *c = o + 5 * i;
                     if (!c[0]) continue;
@@ -1631,6 +1685,9 @@ static NTSTATUS submit(void *p)
                     else d.slice = c[1] >> 16 & 0xffff;
                     d.loadAction = load;
                     d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
+                    if (drop_color_store && i == 0 && ct.textureType == MTLTextureType2D
+                        && ct.sampleCount == 1 && o[48] == ct.width && o[49] == ct.height)
+                        d.storeAction = MTLStoreActionDontCare;
                     if (load == MTLLoadActionClear) d.clearColor = make_clear_color(fmt, c[3], c[4]);
                 }
                 const u64 *dp = o + 40, *st = o + 44;
