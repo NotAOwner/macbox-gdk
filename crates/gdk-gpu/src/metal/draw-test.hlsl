@@ -87,3 +87,16 @@ float4 ps_colour(Coloured v) : SV_Target0
 {
     return v.colour;
 }
+
+// Vertex program invocations: each adds one to a counter, a root UAV
+// (u0 space0), so the counter is the invocations that ran.
+RWByteAddressBuffer invocations : register(u0, space0);
+
+V vs_count(uint id : SV_VertexID)
+{
+    uint old;
+    invocations.InterlockedAdd(0, 1, old);
+    V v;
+    v.position = corner(id);
+    return v;
+}

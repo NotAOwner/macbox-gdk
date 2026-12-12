@@ -723,7 +723,7 @@ static NTSTATUS submit(void *p)
                                             .counted = co[5] != 0,
                                             .widest = (uint32_t)co[7],
                                             .vertices = 0,
-                                            ._pad = 0,
+                                            .min_vertices = 0,
                                         };
                                         clamped_at[sk] = out_off;
                                     }
@@ -1322,12 +1322,12 @@ static NTSTATUS submit(void *p)
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
                                         .vertices = (uint32_t)(c[0] >= 4 ? c[8] : 0),
-                                        ._pad = 0,
+                                        .min_vertices = c[0] <= 1 ? primitive_vertices(c[8]) : 0,
                                     };
                                     if (pack) {
                                         jobs[ji - 1].widest = (uint32_t)(c[8] | (c[9] << 16));
                                         jobs[ji - 1].vertices = (uint32_t)c[10];
-                                        jobs[ji - 1]._pad = (uint32_t)(mesh_next + 1);
+                                        jobs[ji - 1].min_vertices = (uint32_t)(mesh_next + 1);
                                         if (c[4] == 1)
                                             *(u64 *)((uint8_t *)scratch.contents + out_off - 16) = mesh_next;
                                         mesh_next += c[4];
@@ -1785,6 +1785,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
+                if (o[2] < primitive_vertices(o[0])) break;
                 render_dirty = 1;
                 GPROF_TAG(RPROF_DIRECT);
                 st_draw++;
@@ -1792,6 +1793,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
+                if (o[1] < primitive_vertices(o[0])) break;
                 render_dirty = 1;
                 GPROF_TAG(RPROF_DIRECT);
                 st_draw++;
