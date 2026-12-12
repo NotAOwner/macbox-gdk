@@ -86,7 +86,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 37
+#define ABI 38
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2873,6 +2873,8 @@ static id<MTLTexture> fg_interp_out2;
 static u64 fg_out2_w, fg_out2_h, fg_out2_fmt, fg_out2_usage;
 static id<MTLTexture> fg_ov_ring[2];
 static u64 fg_ov_w[2], fg_ov_h[2], fg_ov_fmt[2], fg_ov_usage[2];
+static id<MTLTexture> fg_pov_ring[2];
+static u64 fg_pov_w[2], fg_pov_h[2], fg_pov_fmt[2], fg_pov_usage[2];
 static u64 fg_async_seq;
 static NSUInteger fg_snap_w, fg_snap_h;
 static float fg_snap_mv_sx = 1.0f, fg_snap_mv_sy = 1.0f;
@@ -3706,6 +3708,7 @@ struct ap_job {
     id<MTLTexture> out_c;
     id<MTLTexture> cur_c;
     id<MTLTexture> ov_c;
+    id<MTLTexture> pov_c;
     id<MTLRenderPipelineState> pipe;
     u64 ready_val;
     u64 done_val;
@@ -3742,6 +3745,7 @@ static void *ap_worker_main(void *unused)
         ap_pending.out_c = nil;
         ap_pending.cur_c = nil;
         ap_pending.ov_c = nil;
+        ap_pending.pov_c = nil;
         ap_pending.pipe = nil;
         ap_has_job = 0;
         if (job.done_val > ap_taken_done) ap_taken_done = job.done_val;
@@ -3755,6 +3759,7 @@ static void *ap_worker_main(void *unused)
                 job.out_c = nil;
                 job.cur_c = nil;
                 job.ov_c = nil;
+                job.pov_c = nil;
                 job.pipe = nil;
                 pthread_mutex_lock(&ap_lock);
                 ap_working = 0;
@@ -3793,6 +3798,11 @@ static void *ap_worker_main(void *unused)
                 if (job.ov_c && overlay_pipeline) {
                     [ienc setRenderPipelineState:overlay_pipeline];
                     [ienc setFragmentTexture:job.ov_c atIndex:0];
+                    [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
+                if (job.pov_c && overlay_pipeline) {
+                    [ienc setRenderPipelineState:overlay_pipeline];
+                    [ienc setFragmentTexture:job.pov_c atIndex:0];
                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 }
                 if (fps_overlay_enabled() && fps_hud_pipeline) {
@@ -3839,6 +3849,11 @@ static void *ap_worker_main(void *unused)
                     [renc setFragmentTexture:job.ov_c atIndex:0];
                     [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 }
+                if (job.pov_c && overlay_pipeline) {
+                    [renc setRenderPipelineState:overlay_pipeline];
+                    [renc setFragmentTexture:job.pov_c atIndex:0];
+                    [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
                 if (fps_overlay_enabled() && fps_hud_pipeline) {
                     struct fps_hud_uniform rhud;
                     fill_fps_hud(&rhud, (float)rvp.width, (float)rvp.height, 0, 1);
@@ -3875,6 +3890,7 @@ static void *ap_worker_main(void *unused)
             job.out_c = nil;
             job.cur_c = nil;
             job.ov_c = nil;
+            job.pov_c = nil;
             job.pipe = nil;
         }
 
@@ -3952,7 +3968,7 @@ static void ap_enqueue(struct ap_job job)
     pthread_mutex_unlock(&ap_lock);
 }
 
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
+struct present_args { u64 frame, refit, texture, overlay, plugin_overlay, ok, width, height, cpu_ns, waited_ns; };
 static NTSTATUS present(void *p)
 {
     struct present_args *a = p;
@@ -4026,7 +4042,16 @@ static NTSTATUS present(void *p)
                                     ov_src.width, ov_src.height, ov_src.pixelFormat,
                                     MTLTextureUsageShaderRead, fg_retain);
                             }
-                            if (cur_c && out_c && (!ov_src || ov_c)) {
+                            id<MTLTexture> pov_src = (a->plugin_overlay && overlay_pipeline) ? OBJ(a->plugin_overlay) : nil;
+                            id<MTLTexture> pov_c = nil;
+                            if (pov_src) {
+                                pov_c = mfx_ensure_private_tex(
+                                    &fg_pov_ring[slot], &fg_pov_w[slot], &fg_pov_h[slot],
+                                    &fg_pov_fmt[slot], &fg_pov_usage[slot],
+                                    pov_src.width, pov_src.height, pov_src.pixelFormat,
+                                    MTLTextureUsageShaderRead, fg_retain);
+                            }
+                            if (cur_c && out_c && (!ov_src || ov_c) && (!pov_src || pov_c)) {
                                 atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
                                 fg_snap_w = 0;
                                 fg_snap_h = 0;
@@ -4069,6 +4094,13 @@ static NTSTATUS present(void *p)
                                                 sourceOrigin:MTLOriginMake(0, 0, 0)
                                                   sourceSize:MTLSizeMake(ov_src.width, ov_src.height, 1)
                                                    toTexture:ov_c destinationSlice:0 destinationLevel:0
+                                           destinationOrigin:MTLOriginMake(0, 0, 0)];
+                                }
+                                if (pov_src && pov_c) {
+                                    [fg_blit copyFromTexture:pov_src sourceSlice:0 sourceLevel:0
+                                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                                  sourceSize:MTLSizeMake(pov_src.width, pov_src.height, 1)
+                                                   toTexture:pov_c destinationSlice:0 destinationLevel:0
                                            destinationOrigin:MTLOriginMake(0, 0, 0)];
                                 }
                                 [fg_blit updateFence:fence];
@@ -4164,6 +4196,7 @@ static NTSTATUS present(void *p)
                                 job.out_c = out_c;
                                 job.cur_c = cur_c;
                                 job.ov_c = ov_c;
+                                job.pov_c = pov_c;
                                 job.pipe = apipe;
                                 job.ready_val = ready_val;
                                 job.done_val = done_val;
@@ -4394,6 +4427,11 @@ static NTSTATUS present(void *p)
                                     [ienc setFragmentTexture:OBJ(a->overlay) atIndex:0];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 }
+                                if (a->plugin_overlay && overlay_pipeline) {
+                                    [ienc setRenderPipelineState:overlay_pipeline];
+                                    [ienc setFragmentTexture:OBJ(a->plugin_overlay) atIndex:0];
+                                    [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                                }
                                 if (fps_overlay_enabled() && fps_hud_pipeline) {
                                     struct fps_hud_uniform ihud;
                                     fill_fps_hud(&ihud, (float)ivp.width, (float)ivp.height, 2, 1);
@@ -4499,6 +4537,11 @@ static NTSTATUS present(void *p)
             if (a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];
                 [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            if (a->plugin_overlay && overlay_pipeline) {
+                [encoder setRenderPipelineState:overlay_pipeline];
+                [encoder setFragmentTexture:OBJ(a->plugin_overlay) atIndex:0];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
         }

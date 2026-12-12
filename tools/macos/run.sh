@@ -266,8 +266,13 @@ d MIMALLOC_ARENA_EAGER_COMMIT 0
 # hard host headroom cap) so macOS cannot compress or swap active game memory.
 d MACBOX_MLOCK_XMEM 1
 
+# Auto-detect ~/macbox user directory for out-of-tree plugins when present.
+if [ -z "${MACBOX_HOME_DIR:-}" ] && [ -d "$HOME/macbox" ]; then
+    export MACBOX_HOME_DIR="$HOME/macbox"
+fi
+
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
-for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_TITLE_HOOKS MACBOX_KEYS_FILE; do
+for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_TITLE_HOOKS MACBOX_KEYS_FILE MACBOX_PLUGINS_DIR MACBOX_HOME_DIR; do
     eval "val=\${$var:-}"
     if [ -n "$val" ]; then
         export "$var=$(winpath "$val")"

@@ -72,6 +72,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+/// Thread-safe RGBA8 overlay compositor for user-supplied MacBox plugins.
+pub mod plugin_overlay;
 // mac: `MACBOX_MASK_COUNT=1`, log only.
 mod mask_count;
 // mac: `MACBOX_DRAIN_BEFORE` (default off): commit command buffer before named

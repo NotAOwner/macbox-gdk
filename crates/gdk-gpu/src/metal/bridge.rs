@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 37;
+pub(crate) const ABI: u64 = 38;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -37,7 +37,6 @@ pub(crate) enum Call {
     Wait = 8,
     Texture = 9,
     Sampler = 10,
-    #[cfg(test)]
     Region = 11,
     Graphics = 12,
     Depth = 13,
@@ -383,6 +382,8 @@ pub(crate) struct PresentArgs {
     pub(crate) texture: u64,
     /// A texture blended over it by its alpha, or 0.
     pub(crate) overlay: u64,
+    /// An optional plugin overlay texture blended on top of `overlay`, or 0.
+    pub(crate) plugin_overlay: u64,
     pub(crate) ok: u64,
     pub(crate) width: u64,
     pub(crate) height: u64,
@@ -587,7 +588,6 @@ pub(crate) struct ArchiveStatsArgs {
     pub(crate) rename_failures: u64,
 }
 
-#[cfg(test)]
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct RegionArgs {
