@@ -3886,10 +3886,34 @@ static struct ap_job ap_pending;
 // value is satisfied without depending on later work. Under `ap_lock`.
 static u64 ap_taken_done;
 
+// Promote hot render/present/submission threads to QOS_CLASS_USER_INTERACTIVE
+// once per thread so macOS schedules them on Performance cores instead of
+// Efficiency cores (opt-out: MACBOX_PCORE_QOS=0).
+static int pcore_qos_enabled(void)
+{
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("MACBOX_PCORE_QOS");
+        cached = !(e && (!strcmp(e, "0") || !strcasecmp(e, "off") || !strcasecmp(e, "false")));
+    }
+    return cached;
+}
+
+static void pcore_promote_thread_once(void)
+{
+    static __thread int promoted = 0;
+    if (__builtin_expect(promoted, 1)) return;
+    promoted = 1;
+    if (pcore_qos_enabled()) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
 static void *ap_worker_main(void *unused)
 {
     (void)unused;
     pthread_setname_np("macbox metal present");
+    pcore_promote_thread_once();
     for (;;) {
         struct ap_job job;
         pthread_mutex_lock(&ap_lock);
@@ -4124,6 +4148,7 @@ static void ap_enqueue(struct ap_job job)
 struct present_args { u64 frame, refit, texture, overlay, plugin_overlay, ok, width, height, cpu_ns, waited_ns; };
 static NTSTATUS present(void *p)
 {
+    pcore_promote_thread_once();
     struct present_args *a = p;
     @autoreleasepool {
         if (!layer) return 0;

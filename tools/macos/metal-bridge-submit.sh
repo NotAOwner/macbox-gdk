@@ -66,6 +66,7 @@ static int adjacent_clear_kills_color_store(const u64 *o, const u64 *w, u64 word
 struct submit_args { u64 stream, words, ok, serial, bad, flags, drains, drain_empty, drain_ns; };
 static NTSTATUS submit(void *p)
 {
+    pcore_promote_thread_once();
     struct submit_args *a = p;
     a->drains = 0;
     a->drain_empty = 0;
@@ -5894,9 +5895,20 @@ static NTSTATUS set_thread_qos(void *p)
     return 0;
 }
 
+static int cold_pageout_enabled(void)
+{
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("MACBOX_COLD_PAGEOUT");
+        cached = !(e && (!strcmp(e, "0") || !strcasecmp(e, "off") || !strcasecmp(e, "false")));
+    }
+    return cached;
+}
+
 // 25: puts a wrap in (`resident=1`) or takes it out (`resident=0`) of the
 // residency set (`MACBOX_COLD_UNRESIDENT`), letting macOS compress/reclaim
-// untouched title memory on tight-RAM hosts.
+// untouched title memory (Copy-1 wraps whose textures are already mirrored in
+// Copy-2 MTLTextures) instead of doubling physical RAM usage.
 struct residency_args { u64 handle, resident; };
 static NTSTATUS set_residency(void *p)
 {
@@ -5913,6 +5925,16 @@ static NTSTATUS set_residency(void *p)
         os_unfair_lock_lock(&residency_lock);
         residency_flush_removals = 1;
         os_unfair_lock_unlock(&residency_lock);
+#ifdef MADV_PAGEOUT
+        if (cold_pageout_enabled() && [b conformsToProtocol:@protocol(MTLBuffer)]) {
+            id<MTLBuffer> mb = (id<MTLBuffer>)b;
+            void *ptr = mb.contents;
+            size_t len = (size_t)mb.length;
+            if (ptr && len >= 65536) {
+                (void)madvise(ptr, len, MADV_PAGEOUT);
+            }
+        }
+#endif
     }
     return 0;
 }

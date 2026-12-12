@@ -79,6 +79,11 @@ impl Wrap {
     }
 
     #[inline]
+    fn is_lazy(&self) -> bool {
+        self.promotion.as_ref().is_some_and(|p| !p.is_completed())
+    }
+
+    #[inline]
     fn new_page_id(id: Option<u32>) -> AtomicU32 {
         AtomicU32::new(id.unwrap_or(NO_PAGE_ID))
     }
@@ -604,8 +609,7 @@ fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
         if let Some(m) = super::metal() {
             m.set_resident(w.handle, true);
         }
-        if w.lazy.swap(false, Ordering::AcqRel)
-            && w.page_id().is_none()
+        if w.page_id().is_none()
             && let Some(id) = super::pages::added(start as u64, w.len as u64, w.gpu)
         {
             w.set_page_id(Some(id));
@@ -1902,13 +1906,16 @@ fn note_page_used(va: u64, len: u64) {
 static COLD_OUT: Mutex<Option<std::collections::HashMap<Handle, usize>>> = Mutex::new(None);
 static COLD_OUT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static COLD_BACK: AtomicU64 = AtomicU64::new(0);
-const COLD_FRAMES: u32 = 1200;
-const COLD_MIN_LEN: usize = 4 << 20;
+const COLD_FRAMES: u32 = 300;
+const COLD_MIN_LEN: usize = 1 << 20;
 
 fn cold_unresident_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("MACBOX_COLD_UNRESIDENT").is_ok_and(|v| v.trim() == "1");
+        let on = !matches!(
+            std::env::var("MACBOX_COLD_UNRESIDENT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE")
+        );
         if on {
             tracing::info!(
                 cold_frames = COLD_FRAMES,
@@ -1969,7 +1976,7 @@ fn cold_unresident_pass(frame: u64) {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         let mut cands = Vec::new();
         for (&start, w) in map.iter() {
-            if !w.owned || w.len < COLD_MIN_LEN || w.lazy.load(Ordering::Acquire) {
+            if !w.owned || w.len < COLD_MIN_LEN || w.is_lazy() {
                 continue;
             }
             if frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < u64::from(COLD_FRAMES) {
@@ -2028,7 +2035,7 @@ fn cold_unresident_pass(frame: u64) {
                 && !pin_state.as_ref().is_some_and(|s| s.counts.contains_key(&h))
                 && map.get(&start).is_some_and(|w| {
                     w.handle == h
-                        && !w.lazy.load(Ordering::Acquire)
+                        && !w.is_lazy()
                         && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= u64::from(COLD_FRAMES)
                 });
             if still_cold && out.insert(h, len).is_none() {
@@ -2115,7 +2122,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for (&start, w) in map.iter() {
-            if !w.owned || w.touched.load(Ordering::Acquire) || w.lazy.load(Ordering::Acquire) {
+            if !w.owned || w.touched.load(Ordering::Acquire) || w.is_lazy() {
                 continue;
             }
             let last_used = w.last_used.load(Ordering::Relaxed);
@@ -2195,7 +2202,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
                         && w.len == orig_len
                         && w.owned
                         && !w.touched.load(Ordering::Acquire)
-                        && !w.lazy.load(Ordering::Acquire)
+                        && !w.is_lazy()
                         && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= MIN_AGE =>
                 {
                     (w.handle, w.page_id())

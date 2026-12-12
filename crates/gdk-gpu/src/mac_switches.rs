@@ -1084,13 +1084,14 @@ fn epoch(value: Option<&str>) -> bool {
 
 /// From macOS port : `MACBOX_TEXTURE_WORKERS`'s rule
 /// (`crate::texture`'s worker threads): a count of 2 or more, at most the
-/// CPUs, asks for that many; anything else (and unset) leaves the quarter
-/// of the CPUs, four at most, as before. `None` where that is fewer than
-/// two: the work runs on the submitting thread.
+/// CPUs, asks for that many; anything else (and unset) defaults to half of
+/// the CPUs, eight at most, so multi-core Apple Silicon Macs keep P-cores
+/// busy on parallel texture/upload/descriptor work. `None` where that is
+/// fewer than two: the work runs on the submitting thread.
 pub(crate) fn texture_workers(value: Option<&str>, cpus: usize) -> Option<usize> {
     let threads = match value.and_then(|v| v.trim().parse::<usize>().ok()) {
         Some(asked) if asked >= 2 => asked.min(cpus.max(1)),
-        _ => (cpus / 4).clamp(1, 4),
+        _ => (cpus / 2).clamp(1, 8),
     };
     (threads >= 2).then_some(threads)
 }
@@ -2227,12 +2228,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn texture_workers_are_a_quarter_of_the_cpus_unless_asked_for() {
+    fn texture_workers_scale_to_half_the_cpus_up_to_eight_unless_asked_for() {
         for off in [None, Some(""), Some("0"), Some("1"), Some("many")] {
-            assert_eq!(texture_workers(off, 18), Some(4), "{off:?}");
-            assert_eq!(texture_workers(off, 14), Some(3), "{off:?}");
-            assert_eq!(texture_workers(off, 8), Some(2), "{off:?}");
-            assert_eq!(texture_workers(off, 4), None, "{off:?}");
+            assert_eq!(texture_workers(off, 18), Some(8), "{off:?}");
+            assert_eq!(texture_workers(off, 14), Some(7), "{off:?}");
+            assert_eq!(texture_workers(off, 8), Some(4), "{off:?}");
+            assert_eq!(texture_workers(off, 4), Some(2), "{off:?}");
             assert_eq!(texture_workers(off, 1), None, "{off:?}");
         }
         assert_eq!(texture_workers(Some("6"), 18), Some(6));

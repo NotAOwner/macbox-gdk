@@ -366,8 +366,14 @@ trap 'end_prefix; exit 130' INT
 trap 'end_prefix; exit 143' TERM
 
 # In the background so a signal reaches the traps while gdk-run runs; the
-# terminal stays its input.
-"$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@" <&0 &
+# terminal stays its input. Wrap with `taskpolicy -l 0 -t 0` (opt-out:
+# MACBOX_TASKPOLICY=0) so macOS keeps Wine and title threads on Performance
+# cores and does not clamp the P-cluster frequency floor while GPU-bound.
+if [ "${MACBOX_TASKPOLICY:-1}" != 0 ] && [ -x /usr/sbin/taskpolicy ]; then
+    /usr/sbin/taskpolicy -l 0 -t 0 "$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@" <&0 &
+else
+    "$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@" <&0 &
+fi
 status=0
 wait $! || status=$?
 exit "$status"
