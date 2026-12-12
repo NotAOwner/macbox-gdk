@@ -2570,6 +2570,9 @@ static NTSTATUS submit(void *p)
                     &fg_preui_tex[pi], &fg_preui_w[pi], &fg_preui_h[pi], &fg_preui_fmt[pi], &fg_preui_usage[pi],
                     ptex.width, ptex.height, ptex.pixelFormat, MTLTextureUsageShaderRead, cb_retain);
                 if (!pdst) break;
+                // A fresh blit encoder: an open one may hold an untracked copy
+                // into `ptex` from just before, with nothing ordering the two.
+                END_BLIT
                 BLIT
                 GPROF_TAG(2);
                 [blit copyFromTexture:ptex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)

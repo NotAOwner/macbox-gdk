@@ -4320,6 +4320,8 @@ static NTSTATUS present(void *p)
                                         }
                                     }
                                 }];
+                                // Helper textures and buffers made resident after the commit above.
+                                commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
                                 attach_residency(cb_interp);
                                 [cb_interp commit];
 
@@ -4645,6 +4647,8 @@ static NTSTATUS present(void *p)
                                 track_drawable_gpu(cb_interp);
                                 fgp_watch(drawable_interp, 1, 0.0);
                                 [cb_interp presentDrawable:drawable_interp];
+                                // Helper textures and buffers made resident after the commit above.
+                                commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
                                 attach_residency(cb_interp);
                                 [cb_interp commit];
 
@@ -4693,9 +4697,10 @@ static NTSTATUS present(void *p)
         int pres_fence_armed = 0;
         if (__builtin_expect(fg_cal_cur != nil, 0)) {
             // First encoder of this command buffer: earlier ones are ordered
-            // by `queue_order_event` (`fg_cal_encode` updates `fence` only).
+            // by `queue_order_event`. It reads `fg_prev_color`, which the seed
+            // blit below overwrites, so that blit waits for its `fence` update.
             commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
-            fg_cal_encode(commands, fg_cal_cur, fg_cal_prev, fg_cal_mv);
+            pres_fence_armed = fg_cal_encode(commands, fg_cal_cur, fg_cal_prev, fg_cal_mv);
             rfence_armed = 0;
             render_barrier_pending = 0;
         }
@@ -4703,6 +4708,7 @@ static NTSTATUS present(void *p)
             commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
             if (error_info_level() > 0) sblit.label = @"present-seed-blit";
+            if (pres_fence_armed) [sblit waitForFence:fence];
             id<MTLTexture> seed_src = fg_seed_src ? fg_seed_src : present_src;
             [sblit copyFromTexture:seed_src sourceSlice:0 sourceLevel:0
                       sourceOrigin:MTLOriginMake(0, 0, 0)
