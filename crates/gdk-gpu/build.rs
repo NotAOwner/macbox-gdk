@@ -79,6 +79,15 @@ fn main() {
     ] {
         compile(profile, entry, std::path::Path::new("src/metal/draw-test.hlsl"), dst);
     }
+    println!("cargo:rerun-if-changed=src/metal/pass-split-sync-test.hlsl");
+    for (profile, entry, dst) in [
+        ("vs_6_6", "vs_main", "metal-pass-split-vs.dxil"),
+        ("ps_6_6", "ps_write", "metal-pass-split-write.dxil"),
+        ("ps_6_6", "ps_read_uav", "metal-pass-split-read-uav.dxil"),
+        ("ps_6_6", "ps_read_srv", "metal-pass-split-read-srv.dxil"),
+    ] {
+        compile(profile, entry, std::path::Path::new("src/metal/pass-split-sync-test.hlsl"), dst);
+    }
     println!("cargo:rustc-cfg=macbox_dxc_metal");
     compile("cs_6_0", "main", std::path::Path::new("src/indirect-clamp.hlsl"), "indirect-clamp.dxil");
     println!("cargo:rustc-cfg=macbox_dxc_clamp");
