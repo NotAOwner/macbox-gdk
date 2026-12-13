@@ -4734,7 +4734,10 @@ static NTSTATUS rumble_gamepad(void *p)
     @autoreleasepool {
         GCController *controller = gamepad_slots[slot];
         if (!controller) return 0;
-        // Even a native pad without supported haptics owns its slot.
+        // A pad GameController cannot drive rumble through (its `haptics`
+        // is nil) must not own its slot: the caller then falls through to
+        // XInput, whose SDL path can still reach the motors.
+        if (!controller.haptics) return 0;
         a->native = 1;
         // Resent twice a second anyway, so a motor whose engine Core Haptics
         // stopped (reset, interruption) starts again at the same speed.
