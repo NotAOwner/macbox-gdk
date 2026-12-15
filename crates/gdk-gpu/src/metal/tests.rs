@@ -587,6 +587,137 @@ fn mtl4_compiler_concurrent_compile_and_flush_no_deadlock() {
     outcome.unwrap_or_else(|e| panic!("{e}"));
 }
 
+#[cfg(macbox_dxc_metal)]
+const MTL4_MIGRATE_PHASE: &str = "MACBOX_TEST_MTL4_MIGRATE_PHASE";
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn mtl4_cold_cache_preserves_warm_metal3_and_reuses_ir_on_migration() {
+    const NAME: &str = "mtl4_cold_cache_preserves_warm_metal3_and_reuses_ir_on_migration";
+    if let Ok(phase) = std::env::var(MTL4_MIGRATE_PHASE) {
+        mtl4_migrate_phase(&phase);
+        return;
+    }
+    let Some(m) = bridge(NAME) else { return };
+    match m.compute_pipeline(BINDING, false) {
+        Ok(p) => m.release(p.handle),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {NAME}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = format!(r"Z:\tmp\macbox-mtl4-migrate-{}-{nanos}", std::process::id());
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut outcome = Ok(());
+    for phase in ["seed-m3", "auto-preserve-m3", "migrate-m4", "auto-use-m4"] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(MTL4_MIGRATE_PHASE, phase)
+            .env("MACBOX_METAL_CACHE", &root)
+            .env("MACBOX_TEST_UNSET_MTL4", "1")
+            .env_remove("MACBOX_TEST_FORCE_MTL3")
+            .env_remove("MACBOX_TEST_FORCE_MTL4")
+            .env_remove("MACBOX_TEST_DISABLE_MSC");
+        match phase {
+            "seed-m3" => {
+                cmd.env("MACBOX_TEST_FORCE_MTL3", "1")
+                    .env("MACBOX_METAL_ARCHIVE_WRITE", "1");
+            }
+            "auto-preserve-m3" => {
+                cmd.env("MACBOX_METAL_ARCHIVE_WRITE", "0");
+            }
+            "migrate-m4" => {
+                cmd.env("MACBOX_TEST_FORCE_MTL4", "1")
+                    .env("MACBOX_TEST_DISABLE_MSC", "1")
+                    .env("MACBOX_METAL_ARCHIVE_WRITE", "1");
+            }
+            "auto-use-m4" => {
+                cmd.env("MACBOX_METAL_ARCHIVE_WRITE", "0");
+            }
+            _ => unreachable!(),
+        }
+        let out = cmd.output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() || !text.contains("1 passed") {
+            outcome = Err(format!("phase {phase} failed:\n{text}"));
+            break;
+        }
+        if phase == "migrate-m4" {
+            // Remove the old Metal 3 folder before `auto-use-m4` to prove both that
+            // `auto-use-m4` selects the warmed Metal 4 archive AND that the hard-linked
+            // `.ir` files inside `metal-cache-m4-*/ir/` remain intact after M3 pruning.
+            for entry in std::fs::read_dir(&root).unwrap().filter_map(Result::ok) {
+                if entry.file_name().to_string_lossy().starts_with("metal-cache-v2-") {
+                    std::fs::remove_dir_all(entry.path()).unwrap();
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[cfg(macbox_dxc_metal)]
+fn mtl4_migrate_phase(phase: &str) {
+    let m = metal().expect("the child has the bridge");
+    let cache = std::env::var("MACBOX_METAL_CACHE").unwrap();
+    let run_work = || {
+        draw_triangle("mtl4 migrate", false, None, format::mtl::RGBA8_UNORM);
+        let p = m.compute_pipeline(BINDING, false).expect("compute pipeline");
+        m.release(p.handle);
+    };
+    let find_dir = |prefix: &str| {
+        std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(prefix)))
+    };
+    let count_ir = |dir: &std::path::Path| {
+        std::fs::read_dir(dir.join("ir"))
+            .map(|rd| rd.filter_map(Result::ok).filter(|e| e.path().extension().is_some_and(|x| x == "ir")).count())
+            .unwrap_or(0)
+    };
+    let before = m.archive_stats(false);
+    match phase {
+        "seed-m3" => {
+            run_work();
+            let after = m.archive_stats(true);
+            assert!(after.shards_written >= 2, "expected M3 shards written: {after:?}");
+            let m3 = find_dir("metal-cache-v2-").expect("M3 cache folder");
+            assert!(count_ir(&m3) >= 3, "expected >= 3 .ir files in {m3:?}");
+            assert!(find_dir("metal-cache-m4-").is_none(), "unexpected M4 folder during seed-m3");
+        }
+        "auto-preserve-m3" => {
+            assert!(before.shards_loaded >= 2, "expected M3 shards loaded: {before:?}");
+            run_work();
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 2, "expected M3 archive hits: {after:?}");
+            assert_eq!(after.misses, before.misses, "unexpected miss on preserved M3 cache: {after:?}");
+            assert!(find_dir("metal-cache-m4-").is_none(), "should not create M4 folder while preserving M3");
+        }
+        "migrate-m4" => {
+            // MACBOX_MSC_LIB is invalid in this phase, so succeeding proves 100% IR reuse from M3 fallback.
+            run_work();
+            let after = m.archive_stats(true);
+            assert!(after.shards_written >= 2, "expected M4 shards written: {after:?}");
+            let m4 = find_dir("metal-cache-m4-").expect("M4 cache folder");
+            assert!(count_ir(&m4) >= 3, "expected promoted .ir files in {m4:?}");
+        }
+        "auto-use-m4" => {
+            assert!(before.shards_loaded >= 2, "expected M4 shards loaded: {before:?}");
+            run_work();
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 2, "expected M4 archive hits: {after:?}");
+            assert_eq!(after.misses, before.misses, "unexpected miss on warmed M4 cache: {after:?}");
+        }
+        _ => panic!("unknown phase {phase}"),
+    }
+}
+
 fn mtl4_conc_phase(phase: &str) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let m = metal().expect("the child has the bridge");

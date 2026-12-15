@@ -79,12 +79,22 @@ static void apply_mesh_req_tpg(id desc, u64 tx, u64 ty, u64 tz)
     }
 }
 
+static int mtl4_compiler_explicit(void)
+{
+    static int set = -1;
+    if (set < 0) {
+        const char *e = getenv("MACBOX_METAL_MTL4_COMPILER");
+        set = (e && e[0]) ? 1 : 0;
+    }
+    return set;
+}
+
 static int mtl4_compiler_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("MACBOX_METAL_MTL4_COMPILER");
-        if (e && (strcmp(e, "0") == 0 || strcasecmp(e, "off") == 0)) {
+        if (e && (strcmp(e, "0") == 0 || strcasecmp(e, "off") == 0 || strcasecmp(e, "false") == 0)) {
             on = 0;
         } else {
             on = 0;
@@ -131,6 +141,28 @@ static int mtl4_pick_slot(int kind)
         return (int)(base % (uint32_t)n);
     }
     return atomic_load_explicit(&mtl4_active_slot[kind], memory_order_acquire);
+}
+
+static int mtl4_acquire_slot_rdlock(int kind)
+{
+    int n = mtl4_slot_count > 0 ? mtl4_slot_count : 1;
+    int first = mtl4_pick_slot(kind) % n;
+    if (n > 1) {
+        // First pass: prefer a slot that isn't queued for flush AND isn't write-locked.
+        for (int i = 0; i < n; i++) {
+            int s = (first + i) % n;
+            if (atomic_load_explicit(&mtl4_slot_flush_queued[kind][s], memory_order_acquire)) continue;
+            if (pthread_rwlock_tryrdlock(&mtl4_slot_rwlock[kind][s]) == 0) return s;
+        }
+        // Second pass: take any slot whose rwlock is immediately available so live
+        // compiles never stall behind a flushing slot while holding an XPC permit.
+        for (int i = 0; i < n; i++) {
+            int s = (first + i) % n;
+            if (pthread_rwlock_tryrdlock(&mtl4_slot_rwlock[kind][s]) == 0) return s;
+        }
+    }
+    pthread_rwlock_rdlock(&mtl4_slot_rwlock[kind][first]);
+    return first;
 }
 
 static int init_mtl4_compilers(int with_serializers)
