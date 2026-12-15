@@ -916,9 +916,8 @@ mod helper {
                             let mut guard = probes.lock().unwrap_or_else(|e| e.into_inner());
                             *guard = initial;
                         }
-                        ready.store(true, Ordering::Release);
                         let poll_probes = probes.clone();
-                        let _ = std::thread::Builder::new()
+                        match std::thread::Builder::new()
                             .name("pad second".into())
                             .spawn(move || {
                                 let mut empty_until: [Option<Instant>; PADS] = [None; PADS];
@@ -960,7 +959,19 @@ mod helper {
                                         }
                                     }
                                 }
-                            });
+                            }) {
+                            Ok(_) => {
+                                ready.store(true, Ordering::Release);
+                            }
+                            Err(error) => {
+                                *probes.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    [Probe::Off; PADS];
+                                tracing::warn!(
+                                    %error,
+                                    "pad rearm: second-module poller thread failed to start; disabling second-module probes"
+                                );
+                            }
+                        }
                     }
                     // `XInputEnable(TRUE)` issues each pad's next read from
                     // this thread, and Wine cancels the reads of a thread
