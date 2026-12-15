@@ -6973,3 +6973,162 @@ fn the_memory_budget_leaves_out_memory_wrapped_without_a_copy() {
     m.release(wrap.handle);
     drop(section);
 }
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn in_pass_fragment_uav_barrier_and_merged_pass_split_order_reads_and_preserve_state() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    const VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pass-split-vs.dxil"));
+    const PS_WRITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pass-split-write.dxil"));
+    const PS_READ_UAV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pass-split-read-uav.dxil"));
+    const PS_READ_SRV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pass-split-read-srv.dxil"));
+    const SIZE: u32 = 128;
+    const FRAMES: u32 = 4;
+    const R32_UINT: u64 = 53;
+    const HEAP_IDX: u32 = 1;
+
+    let name = "in_pass_fragment_uav_barrier_and_merged_pass_split_order_reads_and_preserve_state";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param {
+            kind: ParamKind::Constants { dwords: 4 },
+            register: 0,
+            space: 0,
+            visibility: Visibility::Pixel,
+        }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = |code| with_root_signature(code, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = super::format::mtl::RGBA8_UNORM;
+    targets.blend[0] = super::blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let make_pipe = |ps: &[u8]| match m.render_pipeline(Program::Vertex(&vertex), Some(ps), &targets, &[]) {
+        Ok(p) => Some(p),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => None,
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let (Some(writer), Some(reader_uav), Some(reader_srv)) = (
+        make_pipe(&pixel(PS_WRITE)),
+        make_pipe(&pixel(PS_READ_UAV)),
+        make_pipe(&pixel(PS_READ_SRV)),
+    ) else {
+        println!("SKIPPED {name}: no shader converter");
+        return;
+    };
+    let scratch = m
+        .texture(TextureArgs {
+            kind: 2,
+            format: R32_UINT,
+            width: SIZE.into(),
+            height: SIZE.into(),
+            usage: 1 | 2,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("scratch texture");
+    let target = m
+        .texture(TextureArgs {
+            kind: 2,
+            format: super::format::mtl::RGBA8_UNORM,
+            width: SIZE.into(),
+            height: SIZE.into(),
+            usage: 1 | 4,
+            storage: 0,
+            ..Default::default()
+        })
+        .expect("target texture");
+    let (heap, samplers) = (Memory::new(1 << 16), Memory::new(1 << 16));
+    let (wh, ws) = (m.wrap(heap.at, heap.len).unwrap(), m.wrap(samplers.at, samplers.len).unwrap());
+    // SAFETY: heap is 64 KiB, well above 3 entries of 24 bytes.
+    unsafe {
+        let views = heap.at.cast::<Entry>();
+        views.add(HEAP_IDX as usize).write(Entry { gpu: 0, view: scratch.resource_id, metadata: 0 });
+        views.add(HEAP_IDX as usize + 1).write(Entry { gpu: 0, view: scratch.resource_id, metadata: 0 });
+    }
+    let errors0 = m.errors();
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+
+    for mode in 0..3u32 {
+        for frame in 1..=FRAMES {
+            let args: Vec<u8> = [HEAP_IDX, frame + mode * 100, SIZE, SIZE]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let mut s = Stream::default();
+            let att = |load: u8| stream::Attachment { texture: target.handle, load, ..Default::default() };
+            s.pass(&[(att(1), [0.0, 0.0, 0.0, 1.0])], None, None, (SIZE, SIZE), 1, 1);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, SIZE as f32, SIZE as f32, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, SIZE, SIZE]]);
+            s.render_pipeline(writer.handle, 0);
+            s.args(stream::RenderStage::Fragment, (wh.handle, ws.handle), &args);
+            s.draw(3, 0, 3, 1, 0);
+
+            match mode {
+                // 0: In-pass UAV barrier; do NOT re-emit K_ARGS/viewports/raster to verify
+                //    state restoration across the bridge's pass split, and scissor half the
+                //    target to verify Load preserves half 1's blue pixels on the right half.
+                0 => {
+                    s.barrier_resources(
+                        Stream::BARRIER_NO_INDIRECT_BIT | Stream::BARRIER_SCOPE_TEX_ONLY_BIT,
+                        &[scratch.handle],
+                    );
+                    s.scissors(&[[0, 0, SIZE / 2, SIZE]]);
+                    s.render_pipeline(reader_uav.handle, 0);
+                    s.draw(3, 0, 3, 1, 0);
+                }
+                // 1: In-pass UAV -> PIXEL_SHADER_RESOURCE transition (FRAG_ONLY), without
+                //    re-emitting K_ARGS or viewports/scissors.
+                1 => {
+                    s.barrier_resources(
+                        Stream::BARRIER_NO_INDIRECT_BIT
+                            | Stream::BARRIER_SCOPE_TEX_ONLY_BIT
+                            | Stream::BARRIER_RENDER_FRAG_ONLY_BIT,
+                        &[scratch.handle],
+                    );
+                    s.render_pipeline(reader_srv.handle, 0);
+                    s.draw(3, 0, 3, 1, 0);
+                }
+                // 2: Two same-target passes separated by a global barrier (must not merge).
+                _ => {
+                    s.end_pass();
+                    s.barrier();
+                    s.pass(&[(att(0), [0.0, 0.0, 0.0, 1.0])], None, None, (SIZE, SIZE), 1, 1);
+                    s.raster(0, 0, 0, [0.0; 3], 0);
+                    s.viewports(&[[0.0, 0.0, SIZE as f32, SIZE as f32, 0.0, 1.0]]);
+                    s.scissors(&[[0, 0, SIZE, SIZE]]);
+                    s.render_pipeline(reader_uav.handle, 0);
+                    s.args(stream::RenderStage::Fragment, (wh.handle, ws.handle), &args);
+                    s.draw(3, 0, 3, 1, 0);
+                }
+            }
+            s.end_pass();
+
+            let ser = m.submit(&mut s).unwrap_or_else(|bad| panic!("mode={mode} stopped at word {bad}"));
+            assert!(m.wait(ser, Duration::from_secs(5)) >= ser, "GPU timeout in mode={mode}");
+            m.texture_region(target.handle, false, (SIZE, SIZE), pixels.as_mut_ptr(), (SIZE * 4) as usize);
+            let mut wrong = 0usize;
+            for y in 0..SIZE as usize {
+                for x in 0..SIZE as usize {
+                    let off = (y * SIZE as usize + x) * 4;
+                    let px = &pixels[off..off + 4];
+                    let expect = if mode == 0 && x >= (SIZE / 2) as usize {
+                        [0u8, 0, 255, 255]
+                    } else {
+                        [0u8, 255, 0, 255]
+                    };
+                    if px != expect {
+                        wrong += 1;
+                    }
+                }
+            }
+            assert_eq!(wrong, 0, "mode={mode} frame={frame}: {wrong} wrong pixels");
+        }
+    }
+    assert_eq!(m.errors(), errors0, "GPU command buffer reported an error");
+    for h in [wh.handle, ws.handle, scratch.handle, target.handle, writer.handle, reader_uav.handle, reader_srv.handle] {
+        m.release(h);
+    }
+}
