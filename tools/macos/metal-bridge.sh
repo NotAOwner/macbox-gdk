@@ -73,6 +73,7 @@ cat <<'OBJC'
 #import <CoreHaptics/CoreHaptics.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/hid/IOHIDLib.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
