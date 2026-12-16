@@ -26,7 +26,7 @@ Measured on an Apple M4 Pro (24 GiB unified memory, `balanced` preset, warm shad
    - `~25.5 ms` sits inside `multi` compute encoders (`~2,000` dispatches/frame, `~469` compute barriers/frame).
    - Because steady-state gameplay is ~98% GPU-bound (`gpu_gap ~ 0.9 ms`), **cutting GPU compute time is the only way to push native FPS from `~20` toward `25–30` (`50–60` FG FPS).**
 2. **Secondary ceiling — GPU Render (`10.9 ms` color + `2.9 ms` depth, ~31% of GPU wall):**
-   - Default RT lossless compression (`MACBOX_METAL_RT_COMPRESS=1`) and omitting unnecessary `MTLTextureUsagePixelFormatView` (`MACBOX_METAL_RT_NO_PFV=1`) already cut `2.2 ms`.
+   - RT lossless compression (`MACBOX_METAL_RT_COMPRESS=1`, now opt-in: off in the runtime, `run.sh` and every preset) and omitting unnecessary `MTLTextureUsagePixelFormatView` (`MACBOX_METAL_RT_NO_PFV=1`) already cut `2.2 ms`.
 3. **Dynamic / streaming hitches (camera rotation & fast movement — Issues `#76`, `#75`):**
    - In steady idle scenes CPU overhead is hidden behind the GPU, but during rapid streaming bursts synchronous texture detiling (`upload_ms`), `GUARDS` write-lock contention (`crates/gdk-gpu/src/watch.rs`), and `mprotect` (`protection_ms`) still produce `100–365 ms` frame spikes.
 4. **Stability gate — Intermittent `kIOGPUCommandBufferCallbackErrorPageFault` (Issue `#94`):**
@@ -81,7 +81,7 @@ Measured on the same title and scene, with `--stats 3`. Compute time spreads ove
 ## 2. Phased Optimization Plan
 
 ### Phase 1 — Low-Hanging GPU & Descriptor Wins (Quick Isolation Tests)
-- **1A. Measure `MACBOX_FAST_IR=nobounds_force` on Apple 9 (M4 family):**
+- **1A. Measure `MACBOX_METAL_FAST_IR=nobounds_force` on Apple 9 (M4 family):**
   - Issue `#78` added an automatic `nobounds -> nan` fallback for `gpu_family < 1010` in `tools/macos/metal-bridge.sh` to prevent GPU hangs on Apple 7/8/9.
   - Benchmark `nobounds_force` vs `nan` on Apple 9 to quantify the exact `ms` cost of bounds checks in AIR. If safe on Apple 9 (or a specific macOS version), narrow the auto-fallback to Apple 7/8 (`gpu_family < 1009`) only; otherwise keep `nan` as the safe default.
 - **1B. Evaluate PR `#81` (GPU `ShadowTyped` SRV refresh) standalone:**
@@ -129,7 +129,7 @@ Measured on the same title and scene, with `--stats 3`. Compute time spreads ove
 | **`#81`** GPU `ShadowTyped` SRV refresh | Phase 1B | Test standalone against `b0e7b4e` (no `#80`). |
 | **`#86`** Paged GPU compute detiling | Phase 3A | Held pending `make_resident` fix in `acquire_detile_pool` + indirect buffer residency. |
 | **`#80`** Scoped typed-buffer UAV barriers | Phase 2C | Held — `exact = !emit_typed` dropped `bar_res` `408 → 144` and regressed compute `+2.2 ms`. Needs a design that keeps resource-handle narrowing when no typed view aliases the buffer. |
-| **`#85`** HW RT TLAS skip & BLAS compaction | Deferred | Only impacts `MACBOX_METAL_RT=1`; revisit when benchmarking HW RT. |
+| **`#85`** HW RT TLAS skip & BLAS compaction | Deferred | Only impacts `MACBOX_METAL_HW_RT=1`; revisit when benchmarking HW RT. |
 | **`#82`** Offline pipeline prebuild & archive pool | Deferred | Startup/warmup QoL; rebase onto split `metal-bridge-submit.sh`. |
 | **`#88`** Dual-backend frame snapshots | Deferred | Diagnostic tool for visual diffs (`#61`/`#77`). |
 | **`#89`** Native ARM64 Wine 12 + FEX + ARM64EC | Deferred | Major CPU toolchain milestone (`+5k` lines); evaluate separately after GPU FPS work. |

@@ -12,7 +12,7 @@ It is designed for both command-line debugging and launcher UI integration via a
 
 ## Launch-Time Environment Variables
 
-All `MACBOX_SNAP_*` variables are read **once at process startup** into a `OnceLock`. A launcher must set them in the child process environment when starting the game.
+All `MACBOX_SNAP_*` variables are read **once per process**, on first use, into a `OnceLock`. A launcher must set them in the child process environment when starting the game.
 
 | Variable | Default | Description |
 | --- | --- | --- |

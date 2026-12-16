@@ -13,7 +13,7 @@ Usage:
   ./macbox.sh                                  Auto-detect Mac RAM & launch last title (or pick .exe)
   ./macbox.sh <title.exe>                      Auto-detect Mac RAM & launch <title.exe>
   ./macbox.sh run [OPTIONS] <title.exe> [-- <title-args>...]
-  ./macbox.sh precompile [--jobs N] [--no-paired-waves] <game-dir>
+  ./macbox.sh precompile [--jobs N] [--paired-waves|--no-paired-waves] [--cache-dir <dir>] <game-dir>
   ./macbox.sh inspect <title.exe>
   ./macbox.sh config
   ./macbox.sh test
@@ -27,12 +27,13 @@ Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags 
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
 
 Console & Backend:
-  --console <series-s|series-x>   Emulated console profile (default: series-x, or preset)
+  --console <series-s|series-x>   Emulated console profile (default: the preset's; series-x only
+                                  with quality)
   --gpu <metal|d3d12>             GPU backend (default: metal)
   --arm64 | --no-arm64            Use native ARM64 Wine 12 + ARM64EC instead of Rosetta CrossOver Wine
                                   (MACBOX_WINE_ARM64; see docs/macos-arm64.md)
   --arm64ec | --no-arm64ec        Toggle native ARM64EC gdk-run.exe under ARM64 Wine (MACBOX_ARM64EC)
-  --no-execute                    Pass to gdk-run without --execute
+  --execute | --no-execute        Pass --execute to gdk-run (default) or leave it out
 
 Display & Upscaling:
   --window <WxH>                  Max window size, e.g. 1280x720 or 1920x1080
@@ -50,6 +51,9 @@ Display & Upscaling:
                                   Turns --fg on, also over a preset's FG off; --no-fg or
                                   MACBOX_METALFX_FG=0 keeps FG off and drops --fg-auto
   --fps-hud | --no-fps-hud        In-window FPS/RAM HUD at launch; ` toggles it (MACBOX_FPS_HUD)
+  --render-scale <0.35-1.0>       Render resolution scale for the native Metal upscaler
+                                  (MACBOX_RENDER_SCALE); only where the title uses its
+                                  FidelityFX upscaler
 
 Memory & Textures:
   --max-tex-dim <px>              Cap streamed compressed texture dim: 0 (off), 128, 256, 512, 1024
@@ -60,7 +64,8 @@ GPU, Shaders & Streaming:
   --serial-compute <0|direct|pipeline|1>  Compute barrier mode (default: 0)
   --fast-ir <nobounds|nan|0|1|2|3>        Metal IR converter fast mode (default: nobounds)
   --paired-waves | --no-paired-waves      Toggle paired wave64 compute lowering
-  --read-watch | --no-read-watch  Toggle CPU read-watch diagnostics for texback
+  --shader-dir <dir>              Folder of replacement shaders (MACBOX_SHADER_OVERRIDE_DIR)
+  --read-watch | --no-read-watch  Set MACBOX_READ_WATCH, which no code reads (no effect)
   --fault-tracking | --no-fault-tracking  Toggle write-fault page tracking
   --dstorage-workers <N>          DirectStorage worker thread count (default: 6)
   --prewarm                       Translate and compile every pipeline the title creates as it
@@ -82,7 +87,7 @@ Input (Keyboard & Mouse):
   --keymap <pc|legacy>            Keyboard layout (default: pc — true PC gaming binds)
   --mouse-sens <float>            Mouse look sensitivity multiplier (default: 1.0)
   --mouse-deadzone <float>        Right-stick deadzone compensation (default: 0.16)
-  --no-steer-ramp                 Disable smooth analog steering ramp on A/D
+  --steer-ramp | --no-steer-ramp  Toggle smooth analog steering ramp on A/D (default: on)
   --one-pad                       The title sees one pad, always there, fed by the keyboard, the
                                   mouse and every controller, so they work at the same time
                                   (MACBOX_ONE_PAD=1); two controllers are then one player
