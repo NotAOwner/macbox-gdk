@@ -126,6 +126,11 @@ static _Atomic u64 last_compute_serial;
 static u64 last_upload_serial;
 static os_unfair_lock done_lock = OS_UNFAIR_LOCK_INIT;
 static u64 done_contiguous;
+// `wait_serial` callers sleeping until the completion handlers reach their
+// serial; `mark_serial_done` wakes them while any waits.
+static pthread_mutex_t done_wait_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t done_wait_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic u64 done_waiters;
 // Start with a 1024-bit window; grow it if queues finish farther out of order.
 static u64 done_bits_inline[16];
 static u64 *done_bits = done_bits_inline;
@@ -960,10 +965,18 @@ static void mark_serial_done(u64 serial)
     }
 publish_done:;
     u64 cur = done_contiguous;
+    // Publish before unlocking: whoever then reads `done_contiguous` (a
+    // `wait_serial`) finds the completion word at least as far.
+    if (completion_word) {
+        u64 seen = atomic_load(completion_word);
+        while (seen < cur && !atomic_compare_exchange_weak(completion_word, &seen, cur)) {}
+    }
     os_unfair_lock_unlock(&done_lock);
-    if (!completion_word) return;
-    u64 seen = atomic_load(completion_word);
-    while (seen < cur && !atomic_compare_exchange_weak(completion_word, &seen, cur)) {}
+    if (atomic_load(&done_waiters) > 0) {
+        pthread_mutex_lock(&done_wait_lock);
+        pthread_cond_broadcast(&done_wait_cv);
+        pthread_mutex_unlock(&done_wait_lock);
+    }
 }
 
 // Snapshot the contiguous completion counter under the lock used by callbacks.
@@ -973,6 +986,25 @@ static u64 completed_serial(void)
     u64 done = done_contiguous;
     os_unfair_lock_unlock(&done_lock);
     return done;
+}
+
+// A submission took `serial`, and `qseq` from `*order_seq` (0: none), then
+// raised before its command buffer was committed. Called first in its @catch,
+// under `submit_lock`. Nothing will signal either value:
+// - `qseq` is handed back, or the next command buffer ordered on that counter
+//   would wait for it forever. Every reader of the counters holds `submit_lock`.
+// - `serial` is marked done, so `done_contiguous` can pass it once every
+//   earlier serial is done. Its event is not signalled and it is not recorded as
+//   a wait target: earlier command buffers may still be running, and each
+//   queue's event already skips the serials of the other queue.
+// If part of the submission was already committed (a split before MetalFX or
+// frame generation), the caller first retires the detile slots it tagged with
+// `serial`: they are the only slots reused once `done_contiguous` passes a
+// serial (the scratch, TLAB, rect and depth rings follow the queue's event).
+static void abandon_submission(u64 serial, u64 *order_seq, u64 qseq)
+{
+    if (qseq && order_seq && *order_seq == qseq) *order_seq = qseq - 1;
+    if (serial) mark_serial_done(serial);
 }
 
 // Opt-in GPU stream profiler (`MACBOX_METAL_STATS=1`: counts/frame;

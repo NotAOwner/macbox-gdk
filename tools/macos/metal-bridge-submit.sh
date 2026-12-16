@@ -147,6 +147,10 @@ static NTSTATUS submit(void *p)
         int detile_jobs_used_n = 0;
         u64 detile_done_serial = 0;
         int detile_done_loaded = 0;
+        // What this submission took, until its command buffer is committed
+        // (`abandon_submission`).
+        u64 open_serial = 0, open_qseq = 0;
+        id<MTLCommandBuffer> open_cb = nil;
 #define DBG_MARK(st, pos, knd, ln) do { \
             dbg_step = (st); dbg_at = (pos); dbg_kind = (knd); dbg_len = (ln); \
             a->bad = (pos); \
@@ -3879,6 +3883,8 @@ static NTSTATUS submit(void *p)
             }
         }
         u64 serial = ++last_serial;
+        open_serial = serial;
+        open_cb = commands;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rect_slot >= 0) rect_ring_serial[rect_slot] = serial;
@@ -3916,6 +3922,7 @@ static NTSTATUS submit(void *p)
             [commands encodeSignalEvent:event value:serial];
         }
         u64 qseq = (!use_compute && queue_order_event) ? ++queue_order_seq : 0;
+        open_qseq = qseq;
         if (qseq > 0) order_signal(commands, qseq);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch, TLAB, rect-expand, depth-sync, and transient view objects alive until the GPU finishes.
@@ -4053,6 +4060,9 @@ static NTSTATUS submit(void *p)
         DBG_MARK(9, at, 0, 0);
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
         [commands commit];
+        open_serial = 0;
+        open_qseq = 0;
+        open_cb = nil;
         sub_cb_committed = 1;
         detile_overflow = nil;
         detile_overflow_requested = 0;
@@ -4078,6 +4088,19 @@ static NTSTATUS submit(void *p)
         a->serial = serial;
         a->ok = 1;
         } @catch (NSException *ex) {
+            // First: nothing below may leave the serial or the order value
+            // pending. A command buffer that `commit` did commit before raising
+            // finishes them itself.
+            if ((open_serial || open_qseq) && !(open_cb && open_cb.status >= MTLCommandBufferStatusCommitted)) {
+                // A part committed earlier may still use this submission's
+                // detile slots, and nothing tracks when Metal completes it:
+                // retire them for good rather than reuse them on this serial.
+                if (open_serial && sub_cb_committed) {
+                    for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = UINT64_MAX;
+                    for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = UINT64_MAX;
+                }
+                abandon_submission(open_serial, &queue_order_seq, open_qseq);
+            }
             if (detile_overflow_requested) [detile_overflow endResidency];
             NSArray<NSString *> *syms = ex.callStackSymbols;
             fprintf(stderr, "macbox_metal: submit NSException async=%d step=%llu word=%llu/%llu kind=%llu len=%llu name=%s reason=%s\n",
@@ -4122,31 +4145,45 @@ static NTSTATUS submit(void *p)
 // 8: waits until the GPU has finished serial `serial` or `timeout_ms` passed;
 // `done` is the last serial finished.
 struct wait_args { u64 serial, timeout_ms, done; };
+// Waits until the completion handlers have finished every serial up to
+// `want` (`mark_serial_done`), `gpu_dead()` or `deadline_ns` (`now_ns`); the
+// contiguous serial they reached. Each sleep asks for at most 2 ms, so a
+// wake-up that crosses the waiter's check costs about one such slice (the
+// timeout requested, not a scheduling guarantee).
+static u64 wait_done_contiguous(u64 want, u64 deadline_ns)
+{
+    u64 cur = completed_serial();
+    if (cur >= want) return cur;
+    atomic_fetch_add(&done_waiters, 1);
+    pthread_mutex_lock(&done_wait_lock);
+    while ((cur = completed_serial()) < want && !gpu_dead()) {
+        u64 now = now_ns();
+        if (now >= deadline_ns) break;
+        u64 slice = deadline_ns - now < 2000000 ? deadline_ns - now : 2000000;
+        struct timespec rel = { 0, (long)slice };
+        pthread_cond_timedwait_relative_np(&done_wait_cv, &done_wait_lock, &rel);
+    }
+    pthread_mutex_unlock(&done_wait_lock);
+    atomic_fetch_sub(&done_waiters, 1);
+    return cur;
+}
+
 static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
+    u64 wait_from_ns = now_ns();
     @autoreleasepool {
         if (gpu_dead()) {
             mark_serial_done(a->serial);
             a->done = a->serial;
             return 0;
         }
-        pthread_mutex_lock(&submit_lock);
-        u64 d_target = a->serial < last_direct_serial ? a->serial : last_direct_serial;
-        u64 compute_at_wait = last_compute_serial;
-        u64 c_target = a->serial < compute_at_wait ? a->serial : compute_at_wait;
-        pthread_mutex_unlock(&submit_lock);
-        if (d_target > 0) {
-            [event waitUntilSignaledValue:d_target timeoutMS:a->timeout_ms];
-        }
-        if (compute_event && c_target > 0) {
-            [compute_event waitUntilSignaledValue:c_target timeoutMS:a->timeout_ms];
-        }
-        os_unfair_lock_lock(&done_lock);
-        u64 cur = done_contiguous;
-        os_unfair_lock_unlock(&done_lock);
-        u64 ev_val = event.signaledValue;
-        a->done = (compute_at_wait > 0) ? cur : (cur > ev_val ? cur : ev_val);
+        // A queue event can move before Metal has released unretained
+        // resources. Only the contiguous completion published by the
+        // handlers permits reuse. Both queues share one timeout budget.
+        u64 budget = a->timeout_ms > (UINT64_MAX - wait_from_ns) / 1000000
+            ? UINT64_MAX - wait_from_ns : a->timeout_ms * 1000000;
+        a->done = wait_done_contiguous(a->serial, wait_from_ns + budget);
     }
     return 0;
 }
