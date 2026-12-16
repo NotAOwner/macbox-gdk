@@ -587,6 +587,137 @@ fn mtl4_compiler_concurrent_compile_and_flush_no_deadlock() {
     outcome.unwrap_or_else(|e| panic!("{e}"));
 }
 
+#[cfg(macbox_dxc_metal)]
+const MTL4_MIGRATE_PHASE: &str = "MACBOX_TEST_MTL4_MIGRATE_PHASE";
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn mtl4_cold_cache_preserves_warm_metal3_and_reuses_ir_on_migration() {
+    const NAME: &str = "mtl4_cold_cache_preserves_warm_metal3_and_reuses_ir_on_migration";
+    if let Ok(phase) = std::env::var(MTL4_MIGRATE_PHASE) {
+        mtl4_migrate_phase(&phase);
+        return;
+    }
+    let Some(m) = bridge(NAME) else { return };
+    match m.compute_pipeline(BINDING, false) {
+        Ok(p) => m.release(p.handle),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {NAME}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = format!(r"Z:\tmp\macbox-mtl4-migrate-{}-{nanos}", std::process::id());
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut outcome = Ok(());
+    for phase in ["seed-m3", "auto-preserve-m3", "migrate-m4", "auto-use-m4"] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(MTL4_MIGRATE_PHASE, phase)
+            .env("MACBOX_METAL_CACHE", &root)
+            .env("MACBOX_TEST_UNSET_MTL4", "1")
+            .env_remove("MACBOX_TEST_FORCE_MTL3")
+            .env_remove("MACBOX_TEST_FORCE_MTL4")
+            .env_remove("MACBOX_TEST_DISABLE_MSC");
+        match phase {
+            "seed-m3" => {
+                cmd.env("MACBOX_TEST_FORCE_MTL3", "1")
+                    .env("MACBOX_METAL_ARCHIVE_WRITE", "1");
+            }
+            "auto-preserve-m3" => {
+                cmd.env("MACBOX_METAL_ARCHIVE_WRITE", "0");
+            }
+            "migrate-m4" => {
+                cmd.env("MACBOX_TEST_FORCE_MTL4", "1")
+                    .env("MACBOX_TEST_DISABLE_MSC", "1")
+                    .env("MACBOX_METAL_ARCHIVE_WRITE", "1");
+            }
+            "auto-use-m4" => {
+                cmd.env("MACBOX_METAL_ARCHIVE_WRITE", "0");
+            }
+            _ => unreachable!(),
+        }
+        let out = cmd.output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() || !text.contains("1 passed") {
+            outcome = Err(format!("phase {phase} failed:\n{text}"));
+            break;
+        }
+        if phase == "migrate-m4" {
+            // Remove the old Metal 3 folder before `auto-use-m4` to prove both that
+            // `auto-use-m4` selects the warmed Metal 4 archive AND that the hard-linked
+            // `.ir` files inside `metal-cache-m4-*/ir/` remain intact after M3 pruning.
+            for entry in std::fs::read_dir(&root).unwrap().filter_map(Result::ok) {
+                if entry.file_name().to_string_lossy().starts_with("metal-cache-v2-") {
+                    std::fs::remove_dir_all(entry.path()).unwrap();
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[cfg(macbox_dxc_metal)]
+fn mtl4_migrate_phase(phase: &str) {
+    let m = metal().expect("the child has the bridge");
+    let cache = std::env::var("MACBOX_METAL_CACHE").unwrap();
+    let run_work = || {
+        draw_triangle("mtl4 migrate", false, None, format::mtl::RGBA8_UNORM);
+        let p = m.compute_pipeline(BINDING, false).expect("compute pipeline");
+        m.release(p.handle);
+    };
+    let find_dir = |prefix: &str| {
+        std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(prefix)))
+    };
+    let count_ir = |dir: &std::path::Path| {
+        std::fs::read_dir(dir.join("ir"))
+            .map(|rd| rd.filter_map(Result::ok).filter(|e| e.path().extension().is_some_and(|x| x == "ir")).count())
+            .unwrap_or(0)
+    };
+    let before = m.archive_stats(false);
+    match phase {
+        "seed-m3" => {
+            run_work();
+            let after = m.archive_stats(true);
+            assert!(after.shards_written >= 2, "expected M3 shards written: {after:?}");
+            let m3 = find_dir("metal-cache-v2-").expect("M3 cache folder");
+            assert!(count_ir(&m3) >= 3, "expected >= 3 .ir files in {m3:?}");
+            assert!(find_dir("metal-cache-m4-").is_none(), "unexpected M4 folder during seed-m3");
+        }
+        "auto-preserve-m3" => {
+            assert!(before.shards_loaded >= 2, "expected M3 shards loaded: {before:?}");
+            run_work();
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 2, "expected M3 archive hits: {after:?}");
+            assert_eq!(after.misses, before.misses, "unexpected miss on preserved M3 cache: {after:?}");
+            assert!(find_dir("metal-cache-m4-").is_none(), "should not create M4 folder while preserving M3");
+        }
+        "migrate-m4" => {
+            // MACBOX_MSC_LIB is invalid in this phase, so succeeding proves 100% IR reuse from M3 fallback.
+            run_work();
+            let after = m.archive_stats(true);
+            assert!(after.shards_written >= 2, "expected M4 shards written: {after:?}");
+            let m4 = find_dir("metal-cache-m4-").expect("M4 cache folder");
+            assert!(count_ir(&m4) >= 3, "expected promoted .ir files in {m4:?}");
+        }
+        "auto-use-m4" => {
+            assert!(before.shards_loaded >= 2, "expected M4 shards loaded: {before:?}");
+            run_work();
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 2, "expected M4 archive hits: {after:?}");
+            assert_eq!(after.misses, before.misses, "unexpected miss on warmed M4 cache: {after:?}");
+        }
+        _ => panic!("unknown phase {phase}"),
+    }
+}
+
 fn mtl4_conc_phase(phase: &str) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let m = metal().expect("the child has the bridge");
@@ -7017,5 +7148,164 @@ fn a_resized_and_repainted_window_still_shows_the_layer() {
         assert!((1.0 - now.height as f64 / f64::from(client.bottom) / scale).abs() < 0.01, "{width}x{height}: {}x{} drawn for a client area of {client:?}", now.width, now.height);
         let grew = now.width > made.width;
         assert_eq!(grew, f64::from(client.right) > 480.0, "the layer kept its first size");
+    }
+}
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn in_pass_fragment_uav_barrier_and_merged_pass_split_order_reads_and_preserve_state() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    const VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pass-split-vs.dxil"));
+    const PS_WRITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pass-split-write.dxil"));
+    const PS_READ_UAV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pass-split-read-uav.dxil"));
+    const PS_READ_SRV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pass-split-read-srv.dxil"));
+    const SIZE: u32 = 128;
+    const FRAMES: u32 = 4;
+    const R32_UINT: u64 = 53;
+    const HEAP_IDX: u32 = 1;
+
+    let name = "in_pass_fragment_uav_barrier_and_merged_pass_split_order_reads_and_preserve_state";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param {
+            kind: ParamKind::Constants { dwords: 4 },
+            register: 0,
+            space: 0,
+            visibility: Visibility::Pixel,
+        }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = |code| with_root_signature(code, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = super::format::mtl::RGBA8_UNORM;
+    targets.blend[0] = super::blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let make_pipe = |ps: &[u8]| match m.render_pipeline(Program::Vertex(&vertex), Some(ps), &targets, &[]) {
+        Ok(p) => Some(p),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => None,
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let (Some(writer), Some(reader_uav), Some(reader_srv)) = (
+        make_pipe(&pixel(PS_WRITE)),
+        make_pipe(&pixel(PS_READ_UAV)),
+        make_pipe(&pixel(PS_READ_SRV)),
+    ) else {
+        println!("SKIPPED {name}: no shader converter");
+        return;
+    };
+    let scratch = m
+        .texture(TextureArgs {
+            kind: 2,
+            format: R32_UINT,
+            width: SIZE.into(),
+            height: SIZE.into(),
+            usage: 1 | 2,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("scratch texture");
+    let target = m
+        .texture(TextureArgs {
+            kind: 2,
+            format: super::format::mtl::RGBA8_UNORM,
+            width: SIZE.into(),
+            height: SIZE.into(),
+            usage: 1 | 4,
+            storage: 0,
+            ..Default::default()
+        })
+        .expect("target texture");
+    let (heap, samplers) = (Memory::new(1 << 16), Memory::new(1 << 16));
+    let (wh, ws) = (m.wrap(heap.at, heap.len).unwrap(), m.wrap(samplers.at, samplers.len).unwrap());
+    // SAFETY: heap is 64 KiB, well above 3 entries of 24 bytes.
+    unsafe {
+        let views = heap.at.cast::<Entry>();
+        views.add(HEAP_IDX as usize).write(Entry { gpu: 0, view: scratch.resource_id, metadata: 0 });
+        views.add(HEAP_IDX as usize + 1).write(Entry { gpu: 0, view: scratch.resource_id, metadata: 0 });
+    }
+    let errors0 = m.errors();
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+
+    for mode in 0..3u32 {
+        for frame in 1..=FRAMES {
+            let args: Vec<u8> = [HEAP_IDX, frame + mode * 100, SIZE, SIZE]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let mut s = Stream::default();
+            let att = |load: u8| stream::Attachment { texture: target.handle, load, ..Default::default() };
+            s.pass(&[(att(1), [0.0, 0.0, 0.0, 1.0])], None, None, (SIZE, SIZE), 1, 1);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, SIZE as f32, SIZE as f32, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, SIZE, SIZE]]);
+            s.render_pipeline(writer.handle, 0);
+            s.args(stream::RenderStage::Fragment, (wh.handle, ws.handle), &args);
+            s.draw(3, 0, 3, 1, 0);
+
+            match mode {
+                // 0: In-pass UAV barrier; do NOT re-emit K_ARGS/viewports/raster to verify
+                //    state restoration across the bridge's pass split, and scissor half the
+                //    target to verify Load preserves half 1's blue pixels on the right half.
+                0 => {
+                    s.barrier_resources(
+                        Stream::BARRIER_NO_INDIRECT_BIT | Stream::BARRIER_SCOPE_TEX_ONLY_BIT,
+                        &[scratch.handle],
+                    );
+                    s.scissors(&[[0, 0, SIZE / 2, SIZE]]);
+                    s.render_pipeline(reader_uav.handle, 0);
+                    s.draw(3, 0, 3, 1, 0);
+                }
+                // 1: In-pass UAV -> PIXEL_SHADER_RESOURCE transition (FRAG_ONLY), without
+                //    re-emitting K_ARGS or viewports/scissors.
+                1 => {
+                    s.barrier_resources(
+                        Stream::BARRIER_NO_INDIRECT_BIT
+                            | Stream::BARRIER_SCOPE_TEX_ONLY_BIT
+                            | Stream::BARRIER_RENDER_FRAG_ONLY_BIT,
+                        &[scratch.handle],
+                    );
+                    s.render_pipeline(reader_srv.handle, 0);
+                    s.draw(3, 0, 3, 1, 0);
+                }
+                // 2: Two same-target passes separated by a global barrier (must not merge).
+                _ => {
+                    s.end_pass();
+                    s.barrier();
+                    s.pass(&[(att(0), [0.0, 0.0, 0.0, 1.0])], None, None, (SIZE, SIZE), 1, 1);
+                    s.raster(0, 0, 0, [0.0; 3], 0);
+                    s.viewports(&[[0.0, 0.0, SIZE as f32, SIZE as f32, 0.0, 1.0]]);
+                    s.scissors(&[[0, 0, SIZE, SIZE]]);
+                    s.render_pipeline(reader_uav.handle, 0);
+                    s.args(stream::RenderStage::Fragment, (wh.handle, ws.handle), &args);
+                    s.draw(3, 0, 3, 1, 0);
+                }
+            }
+            s.end_pass();
+
+            let ser = m.submit(&mut s).unwrap_or_else(|bad| panic!("mode={mode} stopped at word {bad}"));
+            assert!(m.wait(ser, Duration::from_secs(5)) >= ser, "GPU timeout in mode={mode}");
+            m.texture_region(target.handle, false, (SIZE, SIZE), pixels.as_mut_ptr(), (SIZE * 4) as usize);
+            let mut wrong = 0usize;
+            for y in 0..SIZE as usize {
+                for x in 0..SIZE as usize {
+                    let off = (y * SIZE as usize + x) * 4;
+                    let px = &pixels[off..off + 4];
+                    let expect = if mode == 0 && x >= (SIZE / 2) as usize {
+                        [0u8, 0, 255, 255]
+                    } else {
+                        [0u8, 255, 0, 255]
+                    };
+                    if px != expect {
+                        wrong += 1;
+                    }
+                }
+            }
+            assert_eq!(wrong, 0, "mode={mode} frame={frame}: {wrong} wrong pixels");
+        }
+    }
+    assert_eq!(m.errors(), errors0, "GPU command buffer reported an error");
+    for h in [wh.handle, ws.handle, scratch.handle, target.handle, writer.handle, reader_uav.handle, reader_srv.handle] {
+        m.release(h);
     }
 }

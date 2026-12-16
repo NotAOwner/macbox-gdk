@@ -248,6 +248,7 @@ static _Atomic u64 res_od_cnt, res_od_bytes;
 // asynchronously into a new immutable delta shard on a background serial queue (or, in
 // `MACBOX_PREBUILD=1` mode, directly into an 8-slot per-kind parallel builder pool).
 static NSString *ir_cache_dir;
+static NSArray<NSString *> *ir_fallback_dirs;
 static NSString *archive_root;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
@@ -326,6 +327,18 @@ static int prebuild_mode(void)
     return env_on;
 }
 
+static int prewarm_all_mode(void)
+{
+    static int env_on = -1;
+    if (env_on < 0) {
+        const char *e = getenv("MACBOX_PREWARM_ALL");
+        env_on = (e && strcmp(e, "1") == 0);
+    }
+    return env_on;
+}
+
+static int mtl4_cmd_enabled(void);
+
 #include "mtl4_pipeline.h"
 
 // A save waits for this many new pipelines, or `ARCHIVE_SAVE_DELAY_S` after
@@ -363,6 +376,18 @@ static u64 file_size_bytes(NSString *path)
     if (!path) return 0;
     struct stat st;
     return (stat(path.UTF8String, &st) == 0 && st.st_size > 0) ? (u64)st.st_size : 0;
+}
+
+static int dir_has_archive_shards(NSString *dir)
+{
+    if (!dir) return 0;
+    NSArray<NSString *> *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil];
+    for (NSString *name in entries) {
+        if ([name hasPrefix:@"."]) continue;
+        if (![name hasSuffix:@".metallib"]) continue;
+        if (file_size_bytes([dir stringByAppendingPathComponent:name]) > 0) return 1;
+    }
+    return 0;
 }
 
 // Find the existing prefix before creating a cache path. Inspect its real
@@ -421,24 +446,48 @@ static void init_cache(const char *raw, BOOL archive_write)
         return;
     }
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = mtl4_compiler_active
-        ? [NSString stringWithFormat:@"metal-cache-m4-v2-f%d-c%llx-h%x", gpu_family, (unsigned long long)ir_compat_flags(), htag]
-        : (htag == 1
-            ? [NSString stringWithFormat:@"metal-cache-v2-f%d-c%llx", gpu_family, (unsigned long long)ir_compat_flags()]
-            : [NSString stringWithFormat:@"metal-cache-v2-f%d-c%llx-h%x", gpu_family, (unsigned long long)ir_compat_flags(), htag]);
+    uint64_t icf = ir_compat_flags();
+    NSString *m4_tag = [NSString stringWithFormat:@"metal-cache-m4-v2-f%d-c%llx-h%x", gpu_family, (unsigned long long)icf, htag];
+    NSString *m3_default_tag = [NSString stringWithFormat:@"metal-cache-v2-f%d-c%llx", gpu_family, (unsigned long long)icf];
+    NSString *m3_tag = (htag == 1)
+        ? m3_default_tag
+        : [NSString stringWithFormat:@"metal-cache-v2-f%d-c%llx-h%x", gpu_family, (unsigned long long)icf, htag];
+    NSString *m4_default_tag = [NSString stringWithFormat:@"metal-cache-m4-v2-f%d-c%llx-h1", gpu_family, (unsigned long long)icf];
+    if (mtl4_compiler_active && !mtl4_compiler_explicit() && !prebuild_mode() && !prewarm_all_mode() && !mtl4_cmd_enabled()) {
+        NSString *m4_dir = [base stringByAppendingPathComponent:m4_tag];
+        NSString *m3_dir = [base stringByAppendingPathComponent:m3_tag];
+        if (!dir_has_archive_shards(m4_dir) && dir_has_archive_shards(m3_dir)) {
+            mtl4_compiler_active = 0;
+            fprintf(stderr, "macbox_metal: preserving warm Metal 3 pipeline archive in %s (set MACBOX_METAL_MTL4_COMPILER=1 or run tools/macos/prewarm.sh to migrate to Metal 4)\n",
+                    m3_dir.UTF8String ?: "?");
+        }
+    }
+    NSString *tag = mtl4_compiler_active ? m4_tag : m3_tag;
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
+    NSMutableArray<NSString *> *fb_dirs = [NSMutableArray new];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *cand_tag in @[m3_tag, m3_default_tag, m4_default_tag, m4_tag]) {
+        if ([cand_tag isEqualToString:tag]) continue;
+        NSString *cand_ir = [[base stringByAppendingPathComponent:cand_tag] stringByAppendingPathComponent:@"ir"];
+        BOOL is_dir = NO;
+        if ([fm fileExistsAtPath:cand_ir isDirectory:&is_dir] && is_dir && ![fb_dirs containsObject:cand_ir]) {
+            [fb_dirs addObject:cand_ir];
+        }
+    }
+    ir_fallback_dirs = fb_dirs.count ? [fb_dirs copy] : nil;
     archive_root = root;
     NSError *err = nil;
-    if (!external_cache_path(ir_cache_dir) || ![[NSFileManager defaultManager] createDirectoryAtPath:ir_cache_dir withIntermediateDirectories:YES attributes:nil error:&err]) {
+    if (!external_cache_path(ir_cache_dir) || ![fm createDirectoryAtPath:ir_cache_dir withIntermediateDirectories:YES attributes:nil error:&err]) {
         fprintf(stderr, "macbox_metal: cache %s unusable (%s); pipelines are not cached\n",
                 root.UTF8String ?: "?", err ? err.localizedDescription.UTF8String ?: "?" : "inside the source tree");
         ir_cache_dir = nil;
+        ir_fallback_dirs = nil;
         archive_root = nil;
         if (mtl4_compiler_active) mtl4_compiler_active = init_mtl4_compilers(0);
         return;
     }
-    dispatch_qos_class_t qos = prebuild_mode() ? QOS_CLASS_USER_INITIATED : QOS_CLASS_BACKGROUND;
+    dispatch_qos_class_t qos = prebuild_mode() ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, qos, 0);
     archive_save_group = dispatch_group_create();
     if (archive_write) archive_save_queue = dispatch_queue_create("macbox.metal.archive_save", qa);
@@ -635,8 +684,8 @@ static void save_mtl4_slot_on_queue(int kind, int slot)
         }
         pthread_rwlock_wrlock(&mtl4_slot_rwlock[kind][slot]);
         u64 dirty = atomic_exchange_explicit(&mtl4_slot_dirty[kind][slot], 0, memory_order_acq_rel);
-        atomic_store_explicit(&mtl4_slot_flush_queued[kind][slot], 0, memory_order_release);
         if (!dirty) {
+            atomic_store_explicit(&mtl4_slot_flush_queued[kind][slot], 0, memory_order_release);
             pthread_rwlock_unlock(&mtl4_slot_rwlock[kind][slot]);
             return;
         }
@@ -644,6 +693,7 @@ static void save_mtl4_slot_on_queue(int kind, int slot)
             [NSString stringWithFormat:@".mtl4-tmp-%d-%d-%d-%llu.metallib",
                 kind, slot, (int)getpid(), (u64)(uintptr_t)pthread_self()]];
         if (!external_cache_path(tmp)) {
+            atomic_store_explicit(&mtl4_slot_flush_queued[kind][slot], 0, memory_order_release);
             pthread_rwlock_unlock(&mtl4_slot_rwlock[kind][slot]);
             archive_warn(&archive_save_failures, "save", tmp, "path inside the source tree");
             return;
@@ -656,6 +706,7 @@ static void save_mtl4_slot_on_queue(int kind, int slot)
         NSError *err = nil;
         id<MTL4PipelineDataSetSerializer> ser = mtl4_serializers[kind][slot];
         BOOL ok = [ser serializeAsArchiveAndFlushToURL:tmp_url error:&err];
+        atomic_store_explicit(&mtl4_slot_flush_queued[kind][slot], 0, memory_order_release);
         pthread_rwlock_unlock(&mtl4_slot_rwlock[kind][slot]);
         if (!ok) {
             unlink(tmp.UTF8String);
@@ -795,6 +846,13 @@ static void schedule_mtl4_archive_flush(int kind, int slot, u64 dirty_after)
     if (!archive_write_enabled() || !mtl4_serializers[kind][slot]) return;
     if (dirty_after >= mtl4_flush_batch()) {
         if (atomic_exchange_explicit(&mtl4_slot_flush_queued[kind][slot], 1, memory_order_acq_rel) == 0) {
+            // Flip active slot eagerly before the async flush runs so incoming
+            // compiles immediately spill onto the alternate slot during bursts.
+            if (mtl4_double_buffered && mtl4_slot_count > 1) {
+                int expected = slot;
+                atomic_compare_exchange_strong_explicit(&mtl4_active_slot[kind], &expected,
+                    (slot + 1) % mtl4_slot_count, memory_order_acq_rel, memory_order_acquire);
+            }
             dispatch_group_async(archive_save_group, archive_save_queue, ^{
                 @autoreleasepool {
                     save_mtl4_slot_on_queue(kind, slot);
@@ -1826,8 +1884,22 @@ static NTSTATUS init(void *p)
             a->abi = ABI;
             return 0;
         }
-        // Test switch (bit 0): the next shard save fails once, to test rescue/replay.
+        // Test switches (only set by test builds):
+        //   bit 0: fail the next shard save once (rescue/replay test)
+        //   bit 1: force MACBOX_METAL_MTL4_COMPILER=0
+        //   bit 2: force MACBOX_METAL_MTL4_COMPILER=1
+        //   bit 3: unset MACBOX_METAL_MTL4_COMPILER / MACBOX_METAL4_CMD / prewarm overrides
+        //   bit 4: point MACBOX_MSC_LIB at a nonexistent path (prove IR fallback hit)
         archive_fail_next_save = (a->test_hooks & 1) != 0;
+        if (a->test_hooks & 8) {
+            unsetenv("MACBOX_METAL_MTL4_COMPILER");
+            unsetenv("MACBOX_METAL4_CMD");
+            unsetenv("MACBOX_PREBUILD");
+            unsetenv("MACBOX_PREWARM_ALL");
+        }
+        if (a->test_hooks & 2) setenv("MACBOX_METAL_MTL4_COMPILER", "0", 1);
+        if (a->test_hooks & 4) setenv("MACBOX_METAL_MTL4_COMPILER", "1", 1);
+        if (a->test_hooks & 16) setenv("MACBOX_MSC_LIB", "/nonexistent-msc-proof", 1);
         if (!device) {
             if (error_info_level() >= 2)
                 fprintf(stderr, "macbox_metal: warning: MACBOX_METAL_ERROR_INFO >= 2 splits compute encoders and can significantly reduce performance; disable it for benchmarks\n");
@@ -5705,6 +5777,51 @@ struct converted_fn {
     __strong MTLFunctionConstantValues *constants;
 };
 
+static pthread_mutex_t ir_inflight_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ir_inflight_cv = PTHREAD_COND_INITIALIZER;
+static NSMutableSet<NSString *> *ir_inflight;
+static void ir_inflight_release(NSString *key, int owns)
+{
+    if (!owns) return;
+    pthread_mutex_lock(&ir_inflight_lock);
+    [ir_inflight removeObject:key];
+    pthread_cond_broadcast(&ir_inflight_cv);
+    pthread_mutex_unlock(&ir_inflight_lock);
+}
+
+static void ir_cache_put(NSString *key, NSArray *entry_val)
+{
+    os_unfair_lock_lock(&ir_cache_lock);
+    NSUInteger ir_cap = (host_mem_bytes > 0 && host_mem_bytes <= (19ull << 30)) ? 64 : 512;
+    if (ir_cache_dir && ir_cache.count >= ir_cap) {
+        NSArray *keys = [ir_cache allKeys];
+        NSUInteger drop = keys.count / 2;
+        for (NSUInteger di = 0; di < drop; di++) [ir_cache removeObjectForKey:keys[di]];
+    }
+    ir_cache[key] = entry_val;
+    os_unfair_lock_unlock(&ir_cache_lock);
+}
+
+static id<MTLLibrary> ir_load_file(NSString *path, uint32_t magic, NSString **out_entry, NSString **out_reflected)
+{
+    NSData *blob = [NSData dataWithContentsOfFile:path];
+    if (blob.length < 16) return nil;
+    const uint8_t *p = (const uint8_t *)blob.bytes;
+    uint32_t h[4];
+    memcpy(h, p, 16);
+    if (h[0] != magic || (size_t)16 + h[1] + h[2] + h[3] != blob.length || h[1] == 0 || h[3] == 0) return nil;
+    NSString *e_str = [[NSString alloc] initWithBytes:p + 16 length:h[1] encoding:NSUTF8StringEncoding];
+    if (!e_str) return nil;
+    NSString *j_str = h[2] ? [[NSString alloc] initWithBytes:p + 16 + h[1] length:h[2] encoding:NSUTF8StringEncoding] : nil;
+    dispatch_data_t data = dispatch_data_create(p + 16 + h[1] + h[2], h[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSError *lib_err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithData:data error:&lib_err];
+    if (!lib) return nil;
+    *out_entry = e_str;
+    *out_reflected = j_str;
+    return lib;
+}
+
 static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_output, int dual, char *err, size_t errlen, NSString **json, struct converted_fn *out)
 {
     if (out) { out->fn = nil; out->lib = nil; out->entry = nil; out->constants = nil; }
@@ -5724,41 +5841,62 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
         reflected = r.length ? r : nil;
     }
 
-    // 2. On-disk IR cache lookup.
-    NSString *file_path = (!library && ir_cache_dir) ? [ir_cache_dir stringByAppendingPathComponent:[key stringByAppendingString:@".ir"]] : nil;
+    // Single-flight guard: if another worker is already converting this exact
+    // `key`, wait for it and reuse its cached MTLLibrary instead of running
+    // duplicate MSC conversions.
+    int owns_inflight = 0;
+    if (!library) {
+        pthread_mutex_lock(&ir_inflight_lock);
+        if (!ir_inflight) ir_inflight = [NSMutableSet new];
+        while ([ir_inflight containsObject:key]) {
+            pthread_cond_wait(&ir_inflight_cv, &ir_inflight_lock);
+        }
+        os_unfair_lock_lock(&ir_cache_lock);
+        NSArray *cached2 = ir_cache[key];
+        os_unfair_lock_unlock(&ir_cache_lock);
+        if (cached2) {
+            library = cached2[0];
+            entry = cached2[1];
+            NSString *r = cached2[2];
+            reflected = r.length ? r : nil;
+        } else {
+            [ir_inflight addObject:key];
+            owns_inflight = 1;
+        }
+        pthread_mutex_unlock(&ir_inflight_lock);
+    }
+
+    // 2. On-disk IR cache lookup (primary variant dir, then compiler/hint-independent fallback dirs).
+    NSString *ir_name = [key stringByAppendingString:@".ir"];
+    NSString *file_path = (!library && ir_cache_dir) ? [ir_cache_dir stringByAppendingPathComponent:ir_name] : nil;
     if (!library && file_path) {
-        NSData *blob = [NSData dataWithContentsOfFile:file_path];
-        if (blob.length >= 16) {
-            const uint8_t *p = (const uint8_t *)blob.bytes;
-            uint32_t h[4];
-            memcpy(h, p, 16);
-            if (h[0] == IR_MAGIC && (size_t)16 + h[1] + h[2] + h[3] == blob.length && h[1] > 0 && h[3] > 0) {
-                NSString *e_str = [[NSString alloc] initWithBytes:p + 16 length:h[1] encoding:NSUTF8StringEncoding];
-                NSString *j_str = h[2] ? [[NSString alloc] initWithBytes:p + 16 + h[1] length:h[2] encoding:NSUTF8StringEncoding] : nil;
-                dispatch_data_t data = dispatch_data_create(p + 16 + h[1] + h[2], h[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-                NSError *lib_err = nil;
-                id<MTLLibrary> lib = [device newLibraryWithData:data error:&lib_err];
-                if (lib && e_str) {
-                    library = lib;
-                    entry = e_str;
-                    reflected = j_str;
-                    os_unfair_lock_lock(&ir_cache_lock);
-                    NSUInteger ir_cap = (device.recommendedMaxWorkingSetSize <= (19ull << 30)) ? 64 : 512;
-                    if (ir_cache_dir && ir_cache.count >= ir_cap) {
-                        NSArray *keys = [ir_cache allKeys];
-                        NSUInteger drop = keys.count / 2;
-                        for (NSUInteger di = 0; di < drop; di++) [ir_cache removeObjectForKey:keys[di]];
-                    }
-                    ir_cache[key] = @[library, entry, reflected ?: @""];
-                    os_unfair_lock_unlock(&ir_cache_lock);
+        id<MTLLibrary> lib = ir_load_file(file_path, IR_MAGIC, &entry, &reflected);
+        if (lib) {
+            library = lib;
+            ir_cache_put(key, @[library, entry, reflected ?: @""]);
+        }
+    }
+    if (!library && ir_fallback_dirs) {
+        for (NSString *fb_dir in ir_fallback_dirs) {
+            NSString *fb_path = [fb_dir stringByAppendingPathComponent:ir_name];
+            id<MTLLibrary> lib = ir_load_file(fb_path, IR_MAGIC, &entry, &reflected);
+            if (lib) {
+                library = lib;
+                ir_cache_put(key, @[library, entry, reflected ?: @""]);
+                if (file_path && external_cache_path(file_path)) {
+                    (void)link(fb_path.UTF8String, file_path.UTF8String);
                 }
+                break;
             }
         }
     }
 
     // 3. Cache miss: run Apple's DXIL-to-Metal-IR converter.
     if (!library) {
-        if (!load_converter(err, errlen)) return nil;
+        if (!load_converter(err, errlen)) {
+            ir_inflight_release(key, owns_inflight);
+            return nil;
+        }
         pthread_mutex_lock(&msc_compile_lock);
         IRCompiler *compiler = ir.CompilerCreate();
         configure(compiler, ir_checked(dxil, len), dxil_has_fp64(dxil, len), mode);
@@ -5767,6 +5905,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
                 snprintf(err, errlen, "this converter has no dual-source blending");
                 ir.CompilerDestroy(compiler);
                 pthread_mutex_unlock(&msc_compile_lock);
+                ir_inflight_release(key, owns_inflight);
                 return nil;
             }
             // IRDualSourceBlendingConfigurationForceEnabled.
@@ -5777,6 +5916,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
                 snprintf(err, errlen, "this converter has no geometry emulation");
                 ir.CompilerDestroy(compiler);
                 pthread_mutex_unlock(&msc_compile_lock);
+                ir_inflight_release(key, owns_inflight);
                 return nil;
             }
             ir.EnableEmulation(compiler, true);
@@ -5800,6 +5940,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
             if (in) ir.ObjectDestroy(in);
             ir.CompilerDestroy(compiler);
             pthread_mutex_unlock(&msc_compile_lock);
+            ir_inflight_release(key, owns_inflight);
             return nil;
         }
         int stage = ir.ObjectStage(out);
@@ -5828,6 +5969,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
         pthread_mutex_unlock(&msc_compile_lock);
         if (!bytes) {
             snprintf(err, errlen, "no metallib for stage %d", stage);
+            ir_inflight_release(key, owns_inflight);
             return nil;
         }
         NSError *lib_err = nil;
@@ -5835,17 +5977,10 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
         library = [device newLibraryWithData:data error:&lib_err];
         if (!library) {
             snprintf(err, errlen, "newLibraryWithData: %s", lib_err.localizedDescription.UTF8String ?: "?");
+            ir_inflight_release(key, owns_inflight);
             return nil;
         }
-        os_unfair_lock_lock(&ir_cache_lock);
-        NSUInteger ir_cap = (host_mem_bytes > 0 && host_mem_bytes <= (19ull << 30)) ? 64 : 512;
-        if (ir_cache_dir && ir_cache.count >= ir_cap) {
-            NSArray *keys = [ir_cache allKeys];
-            NSUInteger drop = keys.count / 2;
-            for (NSUInteger di = 0; di < drop; di++) [ir_cache removeObjectForKey:keys[di]];
-        }
-        ir_cache[key] = @[library, entry, reflected ?: @""];
-        os_unfair_lock_unlock(&ir_cache_lock);
+        ir_cache_put(key, @[library, entry, reflected ?: @""]);
         if (file_path) {
             NSData *e_data = [entry dataUsingEncoding:NSUTF8StringEncoding];
             NSData *j_data = reflected ? [reflected dataUsingEncoding:NSUTF8StringEncoding] : [NSData data];
@@ -5863,6 +5998,8 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
             }
         }
     }
+
+    ir_inflight_release(key, owns_inflight);
 
     if (json) *json = reflected;
     NSError *error = nil;
@@ -5983,7 +6120,10 @@ static int is_transient_compiler_error(NSError *error)
 
 // Cap concurrent live Metal compiler XPC requests (archive hits stay unthrottled)
 // and serialize transient XPC retries so worker bursts never thundering-herd
-// MTLCompilerService into dropping connections.
+// MTLCompilerService into dropping connections or spiking SYS CPU.
+static _Atomic int compiler_xpc_cap;
+static _Atomic int compiler_xpc_debt;
+static int compiler_xpc_user_set;
 static dispatch_semaphore_t compiler_xpc_sem(void)
 {
     static dispatch_semaphore_t sem;
@@ -5991,16 +6131,70 @@ static dispatch_semaphore_t compiler_xpc_sem(void)
     dispatch_once(&once, ^{
         const char *v = getenv("MACBOX_METAL_COMPILER_JOBS");
         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-        long def_jobs = (ncpu > 4) ? (ncpu - 2) : 4;
-        if (def_jobs > 12) def_jobs = 12;
-        long n = (v && v[0]) ? strtol(v, NULL, 10) : def_jobs;
-        if (n < 1) n = 1;
-        if (n > 16) n = 16;
+        u64 ws = device ? (u64)device.recommendedMaxWorkingSetSize : 0;
+        int low_mem = (ws > 0 && ws <= (12ull << 30));
+        long def;
+        if (prebuild_mode() || prewarm_all_mode()) {
+            if (ws > (24ull << 30)) {
+                def = (ncpu < 12) ? ncpu : 12;
+                if (def < 4) def = 4;
+            } else if (!low_mem) {
+                def = (ncpu * 3) / 4;
+                if (def < 6) def = 6;
+                if (def > 10) def = 10;
+            } else {
+                def = 4;
+            }
+        } else {
+            def = low_mem ? 4 : ((ncpu > 4) ? (ncpu / 2) : 4);
+            if (def < 4) def = 4;
+            if (def > 8) def = 8;
+        }
+        long n;
+        if (v && v[0]) {
+            compiler_xpc_user_set = 1;
+            n = strtol(v, NULL, 10);
+            if (n < 1) n = 1;
+            if (n > 24) n = 24;
+        } else {
+            n = def;
+        }
+        atomic_store_explicit(&compiler_xpc_cap, (int)n, memory_order_relaxed);
         sem = dispatch_semaphore_create(n);
     });
     return sem;
 }
 static pthread_mutex_t compiler_retry_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void compiler_xpc_release(dispatch_semaphore_t sem)
+{
+    int d = atomic_load_explicit(&compiler_xpc_debt, memory_order_relaxed);
+    while (d > 0) {
+        if (atomic_compare_exchange_weak_explicit(&compiler_xpc_debt, &d, d - 1,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            return;
+        }
+    }
+    dispatch_semaphore_signal(sem);
+}
+
+// Called under `compiler_retry_lock`: step down XPC concurrency by 2
+// (floor 4 live / 6 prebuild) on transient XPC interrupts without deadlocking.
+static void compiler_xpc_note_interrupt(void)
+{
+    if (compiler_xpc_user_set) return;
+    int floor_jobs = (prebuild_mode() || prewarm_all_mode()) ? 6 : 4;
+    static int effective_cap;
+    if (effective_cap == 0) {
+        effective_cap = atomic_load_explicit(&compiler_xpc_cap, memory_order_relaxed);
+    }
+    if (effective_cap <= floor_jobs) return;
+    int drop = (effective_cap - floor_jobs >= 2) ? 2 : (effective_cap - floor_jobs);
+    int prev = effective_cap;
+    effective_cap -= drop;
+    atomic_fetch_add_explicit(&compiler_xpc_debt, drop, memory_order_acq_rel);
+    fprintf(stderr, "macbox_metal: compiler XPC interrupt — stepping compiler jobs down %d -> %d\n", prev, effective_cap);
+}
 
 static id compile_with_retry(const char *kind_name, NSError **out_error, id (^build)(NSError **))
 {
@@ -6009,9 +6203,10 @@ static id compile_with_retry(const char *kind_name, NSError **out_error, id (^bu
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
     NSError *err = nil;
     id obj = build(&err);
-    dispatch_semaphore_signal(sem);
+    compiler_xpc_release(sem);
     if (!obj && is_transient_compiler_error(err)) {
         pthread_mutex_lock(&compiler_retry_lock);
+        compiler_xpc_note_interrupt();
         // A crashed MTLCompilerService takes a second or two to restart: cover
         // that with capped exponential backoff (~2.5 s worst) instead of giving
         // up after ~300 ms, which negative-cached the pipeline for the session.
@@ -6023,7 +6218,7 @@ static id compile_with_retry(const char *kind_name, NSError **out_error, id (^bu
             err = nil;
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
             obj = build(&err);
-            dispatch_semaphore_signal(sem);
+            compiler_xpc_release(sem);
         }
         pthread_mutex_unlock(&compiler_retry_lock);
     }
@@ -6040,16 +6235,17 @@ static BOOL compile_with_retry_bool(const char *kind_name, NSError **out_error, 
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
     NSError *err = nil;
     BOOL ok = build(&err);
-    dispatch_semaphore_signal(sem);
+    compiler_xpc_release(sem);
     if (!ok && is_transient_compiler_error(err)) {
         pthread_mutex_lock(&compiler_retry_lock);
+        compiler_xpc_note_interrupt();
         for (int retry = 0; !ok && retry < 2 && is_transient_compiler_error(err); retry++) {
             fprintf(stderr, "macbox_metal: compiler service interrupted; retrying %s archive add (%d/2)\n", kind_name, retry + 1);
             usleep((useconds_t)(100000u << retry));
             err = nil;
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
             ok = build(&err);
-            dispatch_semaphore_signal(sem);
+            compiler_xpc_release(sem);
         }
         pthread_mutex_unlock(&compiler_retry_lock);
     }
@@ -6258,7 +6454,7 @@ static NTSTATUS make_pipeline(void *p)
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
             NSError *lerr = nil;
             id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&lerr];
-            dispatch_semaphore_signal(sem);
+            compiler_xpc_release(sem);
             atomic_store(&hud_last_compile_ns, now_ns());
             atomic_fetch_sub(&hud_compiles_active, 1);
             a->convert_us = (now_ns() - t) / 1000;
@@ -6283,6 +6479,7 @@ static NTSTATUS make_pipeline(void *p)
         id<MTLComputePipelineState> pipeline = nil;
         u64 tx = a->threads_x, ty = a->threads_y ? a->threads_y : 1, tz = a->threads_z ? a->threads_z : 1;
         u64 cthreads = tx * ty * tz;
+        int mtl4_transient_fail = 0;
 #if MACBOX_HAVE_MTL4
         if (mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_COMPUTE][0]) {
             if (@available(macOS 26.0, *)) {
@@ -6307,8 +6504,7 @@ static NTSTATUS make_pipeline(void *p)
                     __block int compiled_slot = 0;
                     __block u64 dirty_after = 0;
                     pipeline = compile_with_retry("compute-mtl4", &error, ^id(NSError **e) {
-                        int s = mtl4_pick_slot(ARCHIVE_KIND_COMPUTE);
-                        pthread_rwlock_rdlock(&mtl4_slot_rwlock[ARCHIVE_KIND_COMPUTE][s]);
+                        int s = mtl4_acquire_slot_rdlock(ARCHIVE_KIND_COMPUTE);
                         id<MTL4Compiler> comp4 = mtl4_compilers[ARCHIVE_KIND_COMPUTE][s];
                         id<MTLComputePipelineState> pso = [comp4 newComputePipelineStateWithDescriptor:d4 compilerTaskOptions:opts4 error:e];
                         if (pso && mtl4_serializers[ARCHIVE_KIND_COMPUTE][s]) {
@@ -6320,6 +6516,8 @@ static NTSTATUS make_pipeline(void *p)
                     });
                     if (pipeline) {
                         if (dirty_after) schedule_mtl4_archive_flush(ARCHIVE_KIND_COMPUTE, compiled_slot, dirty_after);
+                    } else if (is_transient_compiler_error(error)) {
+                        mtl4_transient_fail = 1;
                     } else {
                         static _Atomic u64 mtl4_c_fb;
                         if (atomic_fetch_add(&mtl4_c_fb, 1) < 8)
@@ -6331,7 +6529,7 @@ static NTSTATUS make_pipeline(void *p)
             }
         }
 #endif
-        if (!pipeline) {
+        if (!pipeline && !mtl4_transient_fail) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
             if (a->kind != 0) {
@@ -6642,8 +6840,7 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline(int archive_kind, c
     __block int compiled_slot = 0;
     __block u64 dirty_after = 0;
     pipeline = compile_with_retry(label, &err, ^id(NSError **e) {
-        int s = mtl4_pick_slot(archive_kind);
-        pthread_rwlock_rdlock(&mtl4_slot_rwlock[archive_kind][s]);
+        int s = mtl4_acquire_slot_rdlock(archive_kind);
         id<MTL4Compiler> comp4 = mtl4_compilers[archive_kind][s];
         id<MTLRenderPipelineState> pso = [comp4 newRenderPipelineStateWithDescriptor:d4 compilerTaskOptions:opts4 error:e];
         if (pso && mtl4_serializers[archive_kind][s]) {
@@ -6655,6 +6852,8 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline(int archive_kind, c
     });
     if (pipeline) {
         if (dirty_after) schedule_mtl4_archive_flush(archive_kind, compiled_slot, dirty_after);
+    } else if (is_transient_compiler_error(err)) {
+        if (out_err) *out_err = err;
     } else {
         static _Atomic u64 mtl4_g_fb;
         if (atomic_fetch_add(&mtl4_g_fb, 1) < 8)
@@ -6756,6 +6955,7 @@ static NTSTATUS make_graphics(void *p)
                         d4.rasterizationEnabled = YES;
                         d4.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
                         if (vdesc) d4.vertexDescriptor = vdesc;
+                        int mtl4_transient_fail = 0;
                         pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_RENDER, "render-mtl4", d4, &error);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
@@ -6763,7 +6963,13 @@ static NTSTATUS make_graphics(void *p)
                             a->ok = 1;
                             return 0;
                         }
-                        if (!pipeline) error = nil;
+                        if (!pipeline && is_transient_compiler_error(error)) mtl4_transient_fail = 1;
+                        else if (!pipeline) error = nil;
+                        if (mtl4_transient_fail) {
+                            a->build_us = (now_ns() - t) / 1000;
+                            SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                            return 0;
+                        }
                     }
                 }
 #endif
@@ -6836,6 +7042,7 @@ static NTSTATUS make_graphics(void *p)
                             if ((threads & 31) == 0) d4.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
                             apply_mesh_req_tpg(d4, mx, my, mz);
                         }
+                        int mtl4_transient_fail = 0;
                         pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_MESH, "mesh-mtl4", d4, &error);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
@@ -6843,7 +7050,13 @@ static NTSTATUS make_graphics(void *p)
                             a->ok = 1;
                             return 0;
                         }
-                        if (!pipeline) error = nil;
+                        if (!pipeline && is_transient_compiler_error(error)) mtl4_transient_fail = 1;
+                        else if (!pipeline) error = nil;
+                        if (mtl4_transient_fail) {
+                            a->build_us = (now_ns() - t) / 1000;
+                            SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                            return 0;
+                        }
                     }
                 }
 #endif
@@ -6923,6 +7136,7 @@ static NTSTATUS make_graphics(void *p)
                         d4.rasterSampleCount = a->samples ? a->samples : 1;
                         d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
                         d4.rasterizationEnabled = YES;
+                        int mtl4_transient_fail = 0;
                         pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_GEOM, "geom-mtl4", d4, &error);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
@@ -6930,7 +7144,13 @@ static NTSTATUS make_graphics(void *p)
                             a->ok = 1;
                             return 0;
                         }
-                        if (!pipeline) error = nil;
+                        if (!pipeline && is_transient_compiler_error(error)) mtl4_transient_fail = 1;
+                        else if (!pipeline) error = nil;
+                        if (mtl4_transient_fail) {
+                            a->build_us = (now_ns() - t) / 1000;
+                            SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                            return 0;
+                        }
                     }
                 }
 #endif

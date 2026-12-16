@@ -767,7 +767,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         u64 pass_w = 0, pass_h = 0;
         u64 cur_pass_o[52];
-        int has_cur_pass = 0, skip_next_pass = 0;
+        int has_cur_pass = 0, skip_next_pass = 0, pass_waited_all_render = 1;
 
 #define M4_DBG_MARK(st, pos, knd, ln) do { \
             dbg_step = (st); dbg_at = (pos); dbg_kind = (knd); dbg_len = (ln); \
@@ -1045,7 +1045,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 } \
                 [r4 endEncoding]; \
                 r4 = nil; render_dirty = 0; rect_expanded_next = 0; \
-                pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; \
+                pass_w = 0; pass_h = 0; pass_waited_all_render = 1; has_cur_pass = 0; skip_next_pass = 0; \
                 packed_color_target = MTLPixelFormatInvalid; \
                 M4_RESET_R(); \
             } \
@@ -1589,19 +1589,171 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     if ((header & K_BARRIER_NO_IND) == 0) ind_c_saw_barrier = 1;
                 }
                 if (r4 && render_dirty && (header & K_BARRIER_NO_RENDER) == 0) {
-                    if (header & K_BARRIER_RENDER_FRAG_ONLY) {
-                        [r4 barrierAfterEncoderStages:M4_ALL_RENDER
-                                  beforeEncoderStages:MTLStageFragment
-                                    visibilityOptions:bar_vis];
-                    } else {
-                        [r4 barrierAfterEncoderStages:(MTLStageVertex | MTLStageObject | MTLStageMesh)
-                                  beforeEncoderStages:M4_ALL_RENDER
-                                    visibilityOptions:bar_vis];
-                        render_dirty = 0;
+                    int frag_only = (header & K_BARRIER_RENDER_FRAG_ONLY) != 0;
+                    u64 peek = at + len;
+                    while (peek < a->words && (w[peek] & 0xffff) == K_BARRIER) {
+                        u64 pl = (w[peek] >> 16) & 0xffff;
+                        if (!pl || peek + pl > a->words) break;
+                        peek += pl;
                     }
+                    int need_reopen = has_cur_pass && peek < a->words
+                        && (w[peek] & 0xffff) != K_END_PASS && (w[peek] & 0xffff) != K_PASS;
+                    if (!need_reopen) {
+                        M4_END_R4;
+                        st_br++;
+                    } else {
+                        // Metal 4 TBDR forbids waiting on Fragment inside an open render
+                        // encoder; end and reopen with Load actions + fence/queue sync.
+                        if (use_fence) {
+                            if (qid == 0 && tbdr_pipeline) {
+                                [r4 updateFence:mtl4_rfence afterEncoderStages:M4_ALL_RENDER];
+                                rfence_armed = 1;
+                            } else {
+                                [r4 updateFence:qfence4 afterEncoderStages:M4_ALL_RENDER];
+                                fence_armed = 1;
+                            }
+                        }
+                        if (use_qbar) {
+                            [r4 barrierAfterStages:M4_ALL_RENDER beforeQueueStages:M4_ALL_GPU visibilityOptions:q_vis];
+                        }
+                        [r4 endEncoding];
+                        r4 = nil;
+                        render_dirty = 0;
+                        r4_mesh_drew = 0;
+
+                        int more_splits = pass_has_inpass_render_split(w, a->words, at + len);
+                        static const MTLStoreAction split_stores4[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
+                        unsigned used_cmask = 0;
+                        for (int ci = 0; ci < 8; ci++) {
+                            const u64 *c = cur_pass_o + 5 * ci;
+                            if (!c[0]) continue;
+                            used_cmask |= (1u << ci);
+                            __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *d = reusable_c4[ci];
+                            __unsafe_unretained id<MTLTexture> ct = OBJ(c[0]);
+                            d.texture = ct;
+                            d.level = c[1] & 0xffff;
+                            if (ct.textureType == MTLTextureType3D) { d.depthPlane = (c[1] >> 16) & 0xffff; d.slice = 0; }
+                            else { d.slice = (c[1] >> 16) & 0xffff; d.depthPlane = 0; }
+                            d.loadAction = MTLLoadActionLoad;
+                            d.storeAction = more_splits ? MTLStoreActionStore : split_stores4[((c[2] >> 8) & 0xff) % 2];
+                        }
+                        const u64 *dp = cur_pass_o + 40, *st = cur_pass_o + 44;
+                        if (dp[0]) {
+                            __unsafe_unretained MTLRenderPassDepthAttachmentDescriptor *da = reusable_d4;
+                            da.texture = OBJ(dp[0]);
+                            da.level = dp[1] & 0xffff;
+                            da.slice = (dp[1] >> 16) & 0xffff;
+                            da.loadAction = MTLLoadActionLoad;
+                            da.storeAction = more_splits ? MTLStoreActionStore : split_stores4[((dp[2] >> 8) & 0xff) % 2];
+                        }
+                        if (st[0]) {
+                            __unsafe_unretained MTLRenderPassStencilAttachmentDescriptor *sa = reusable_s4;
+                            sa.texture = OBJ(st[0]);
+                            sa.level = st[1] & 0xffff;
+                            sa.slice = (st[1] >> 16) & 0xffff;
+                            sa.loadAction = MTLLoadActionLoad;
+                            sa.storeAction = more_splits ? MTLStoreActionStore : split_stores4[((st[2] >> 8) & 0xff) % 2];
+                        }
+                        reusable_pass4.renderTargetWidth = cur_pass_o[48];
+                        reusable_pass4.renderTargetHeight = cur_pass_o[49];
+                        reusable_pass4.defaultRasterSampleCount = cur_pass_o[50] ? cur_pass_o[50] : 1;
+                        reusable_pass4.renderTargetArrayLength = cur_pass_o[51] > 1 ? cur_pass_o[51] : 0;
+                        r4 = [cb4 renderCommandEncoderWithDescriptor:reusable_pass4];
+                        for (unsigned m = used_cmask; m; m &= m - 1) reusable_c4[__builtin_ctz(m)].texture = nil;
+                        if (dp[0]) reusable_d4.texture = nil;
+                        if (st[0]) reusable_s4.texture = nil;
+                        if (!r4) { ok = 0; break; }
+                        st_renc++; st_br++; cb_encoded = 1;
+                        if (__builtin_expect(err_info > 0, 0)) {
+                            r4.label = [NSString stringWithFormat:@"mtl4-render#%llu-split(%llux%llu)",
+                                        (unsigned long long)st_renc, (unsigned long long)cur_pass_o[48], (unsigned long long)cur_pass_o[49]];
+                        }
+                        if (!frag_only) render_bar_pending = 1;
+                        pass_waited_all_render = 1;
+                        if (use_qbar) {
+                            if (tbdr_pipeline && qid == 0 && !render_bar_pending) {
+                                [r4 barrierAfterQueueStages:M4_ALL_RENDER beforeStages:MTLStageFragment visibilityOptions:q_vis];
+                                pass_waited_all_render = 0;
+                                if (!use_fence) st_rpipe++;
+                            } else {
+                                [r4 barrierAfterQueueStages:M4_ALL_GPU beforeStages:M4_ALL_RENDER visibilityOptions:q_vis];
+                            }
+                        }
+                        last_was_render = 1;
+                        if (use_fence) {
+                            if (fence_armed) [r4 waitForFence:qfence4 beforeEncoderStages:M4_ALL_RENDER];
+                            if (qid == 0 && rfence_armed) {
+                                if (render_bar_pending || !tbdr_pipeline) {
+                                    [r4 waitForFence:mtl4_rfence beforeEncoderStages:M4_ALL_RENDER];
+                                    pass_waited_all_render = 1;
+                                    render_bar_pending = 0;
+                                } else {
+                                    [r4 waitForFence:mtl4_rfence beforeEncoderStages:MTLStageFragment];
+                                    pass_waited_all_render = 0;
+                                    st_rpipe++;
+                                }
+                            } else {
+                                render_bar_pending = 0;
+                            }
+                        } else {
+                            render_bar_pending = 0;
+                        }
+                        [r4 setArgumentTable:mtl4_at_r[0] atStages:MTLRenderStageVertex];
+                        [r4 setArgumentTable:mtl4_at_r[1] atStages:MTLRenderStageFragment];
+                        if (r4_bound_mesh) [r4 setArgumentTable:mtl4_at_r[2] atStages:MTLRenderStageMesh];
+                        if (r4_bound_obj) [r4 setArgumentTable:mtl4_at_r[3] atStages:MTLRenderStageObject];
+                        if (cur_rpipe_obj) [r4 setRenderPipelineState:cur_rpipe_obj];
+                        if (cur_rdstate != ~0ull) [r4 setDepthStencilState:(cur_rdstate ? OBJ(cur_rdstate) : default_depth4)];
+                        if (cur_has_raster) {
+                            [r4 setCullMode:(MTLCullMode)cur_raster[0]];
+                            [r4 setFrontFacingWinding:(MTLWinding)cur_raster[1]];
+                            [r4 setTriangleFillMode:(MTLTriangleFillMode)cur_raster[2]];
+                            [r4 setDepthBias:as_float(cur_raster[3]) slopeScale:as_float(cur_raster[4]) clamp:as_float(cur_raster[5])];
+                            [r4 setDepthClipMode:(MTLDepthClipMode)cur_raster[6]];
+                        }
+                        if (cur_vp_n) {
+                            MTLViewport v[16];
+                            for (u64 vi = 0; vi < cur_vp_n; vi++) {
+                                const u64 *x = cur_vp + 3 * vi;
+                                v[vi] = (MTLViewport){as_float(x[0]), as_float(x[0] >> 32), as_float(x[1]), as_float(x[1] >> 32),
+                                                      as_float(x[2]), as_float(x[2] >> 32)};
+                            }
+                            [r4 setViewports:v count:cur_vp_n];
+                        }
+                        if (cur_sc_n) {
+                            MTLScissorRect sr[16];
+                            for (u64 si = 0; si < cur_sc_n; si++) {
+                                const u64 *x = cur_sc + 2 * si;
+                                NSUInteger sx = (NSUInteger)(x[0] & 0xffffffff), sy = (NSUInteger)(x[0] >> 32);
+                                NSUInteger sw = (NSUInteger)(x[1] & 0xffffffff), sh = (NSUInteger)(x[1] >> 32);
+                                if (pass_w && sx > pass_w) sx = pass_w;
+                                if (pass_h && sy > pass_h) sy = pass_h;
+                                if (pass_w && sx + sw > pass_w) sw = pass_w - sx;
+                                if (pass_h && sy + sh > pass_h) sh = pass_h - sy;
+                                sr[si] = (MTLScissorRect){sx, sy, sw, sh};
+                            }
+                            [r4 setScissorRects:sr count:cur_sc_n];
+                        }
+                        if (cur_has_blend) {
+                            [r4 setBlendColorRed:as_float(cur_blend[0]) green:as_float(cur_blend[0] >> 32)
+                                            blue:as_float(cur_blend[1]) alpha:as_float(cur_blend[1] >> 32)];
+                        }
+                        if (cur_has_sref) {
+                            [r4 setStencilFrontReferenceValue:(uint32_t)cur_sref[0] backReferenceValue:(uint32_t)cur_sref[1]];
+                        }
+                    }
+                } else if (r4 && !pass_waited_all_render
+                           && (header & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)) == 0) {
+                    if (use_qbar) {
+                        [r4 barrierAfterQueueStages:M4_ALL_GPU beforeStages:M4_ALL_RENDER visibilityOptions:q_vis];
+                    }
+                    if (use_fence && qid == 0 && rfence_armed) {
+                        [r4 waitForFence:mtl4_rfence beforeEncoderStages:M4_ALL_RENDER];
+                    }
+                    pass_waited_all_render = 1;
                     st_br++;
                 }
-                if (rfence_armed && (header & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)) == 0) {
+                if (!r4 && rfence_armed && (header & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)) == 0) {
                     render_bar_pending = 1;
                 }
                 break;
@@ -1801,7 +1953,8 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 packed_color_target = MTLPixelFormatInvalid;
                 static const MTLLoadAction loads4[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores4[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
-                int drop_color_store = opt_cb_stores
+                int force_store_for_split = pass_has_inpass_render_split(w, a->words, at + len);
+                int drop_color_store = !force_store_for_split && opt_cb_stores
                     && adjacent_clear_kills_color_store(o, w, a->words, at + len,
                                                        clamped_at && scratch ? render_scan_end : a->words);
                 unsigned used_cmask = 0;
@@ -1822,7 +1975,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     if (ct.textureType == MTLTextureType3D) { d.depthPlane = (c[1] >> 16) & 0xffff; d.slice = 0; }
                     else { d.slice = (c[1] >> 16) & 0xffff; d.depthPlane = 0; }
                     d.loadAction = loads4[(c[2] & 0xff) % 3];
-                    d.storeAction = stores4[((c[2] >> 8) & 0xff) % 2];
+                    d.storeAction = force_store_for_split ? MTLStoreActionStore : stores4[((c[2] >> 8) & 0xff) % 2];
                     if (drop_color_store && ci == 0 && ct.textureType == MTLTextureType2D
                         && ct.sampleCount == 1 && o[48] == ct.width && o[49] == ct.height) {
                         d.storeAction = MTLStoreActionDontCare;
@@ -1836,7 +1989,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     da.level = dp[1] & 0xffff;
                     da.slice = (dp[1] >> 16) & 0xffff;
                     da.loadAction = loads4[(dp[2] & 0xff) % 3];
-                    da.storeAction = stores4[((dp[2] >> 8) & 0xff) % 2];
+                    da.storeAction = force_store_for_split ? MTLStoreActionStore : stores4[((dp[2] >> 8) & 0xff) % 2];
                     double cd = as_float(dp[3]);
                     if (da.loadAction == MTLLoadActionClear
                         && da.texture.pixelFormat == MTLPixelFormatDepth16Unorm
@@ -1852,7 +2005,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     sa.level = st[1] & 0xffff;
                     sa.slice = (st[1] >> 16) & 0xffff;
                     sa.loadAction = loads4[(st[2] & 0xff) % 3];
-                    sa.storeAction = stores4[((st[2] >> 8) & 0xff) % 2];
+                    sa.storeAction = force_store_for_split ? MTLStoreActionStore : stores4[((st[2] >> 8) & 0xff) % 2];
                     sa.clearStencil = (uint32_t)st[3];
                 }
                 reusable_pass4.renderTargetWidth = o[48];
@@ -1870,6 +2023,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                                 (unsigned long long)st_renc, (unsigned long long)o[48], (unsigned long long)o[49]];
                 }
                 M4_RESET_R();
+                pass_waited_all_render = 1;
                 if (use_qbar || mfx_post_bar) {
                     if (!mfx_post_bar && tbdr_pipeline && qid == 0 && last_was_render && !render_bar_pending) {
                         if (nonrender_pending) {
@@ -1877,6 +2031,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                             nonrender_pending = 0;
                         }
                         [r4 barrierAfterQueueStages:M4_ALL_RENDER beforeStages:MTLStageFragment visibilityOptions:q_vis];
+                        pass_waited_all_render = 0;
                         if (!use_fence) st_rpipe++;
                     } else {
                         [r4 barrierAfterQueueStages:(mfx_post_bar ? MTLStageAll : M4_ALL_GPU)
@@ -1893,9 +2048,11 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     if (qid == 0 && rfence_armed) {
                         if (render_bar_pending || !tbdr_pipeline) {
                             [r4 waitForFence:mtl4_rfence beforeEncoderStages:M4_ALL_RENDER];
+                            pass_waited_all_render = 1;
                             render_bar_pending = 0;
                         } else {
                             [r4 waitForFence:mtl4_rfence beforeEncoderStages:MTLStageFragment];
+                            pass_waited_all_render = 0;
                             st_rpipe++;
                         }
                     } else {
@@ -1916,7 +2073,8 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     u64 peek = at + len;
                     while (peek < a->words) {
                         u64 ph = w[peek], pl = (ph >> 16) & 0xffff, pk = ph & 0xffff;
-                        if (pk == K_BARRIER && pl > 0 && peek + pl <= a->words) peek += pl;
+                        if (pk == K_BARRIER && pl > 0 && peek + pl <= a->words
+                            && (!render_dirty || (ph & K_BARRIER_NO_RENDER) != 0)) peek += pl;
                         else break;
                     }
                     if (peek < a->words) {
@@ -1950,6 +2108,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                                 for (u64 i = peek + nl, k = indirect_seen; i < a->words;) {
                                     u64 h = w[i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
                                     if (l == 0 || sk == K_END_PASS || sk == K_PASS) break;
+                                    if (sk == K_EXPAND_RECTS_INDIRECT) { same = 0; break; }
                                     if (sk == K_INDIRECT && l == 17) {
                                         if (w[i + 1] != 2 && !clamped_at[k] && w[i + 5] && w[i + 2]) { same = 0; break; }
                                         k++;

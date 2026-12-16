@@ -118,13 +118,30 @@ pub(crate) fn supports_rg32_shader_atomic() -> bool {
     gpu_family() >= 1009
 }
 
-/// The bridge's test switches: a save of the pipeline archive fails once when
-/// `MACBOX_TEST_ARCHIVE_FAIL_SAVE` is set. Only in the test build.
+/// The bridge's test switches. Only in the test build (Wine's unix side does
+/// not inherit env vars set by a Windows parent for a child process).
 fn test_hooks() -> u64 {
     #[cfg(test)]
-    if std::env::var_os("MACBOX_TEST_ARCHIVE_FAIL_SAVE").is_some() {
-        return 1;
+    {
+        let mut bits = 0u64;
+        if std::env::var_os("MACBOX_TEST_ARCHIVE_FAIL_SAVE").is_some() {
+            bits |= 1;
+        }
+        if std::env::var_os("MACBOX_TEST_FORCE_MTL3").is_some() {
+            bits |= 1 << 1;
+        }
+        if std::env::var_os("MACBOX_TEST_FORCE_MTL4").is_some() {
+            bits |= 1 << 2;
+        }
+        if std::env::var_os("MACBOX_TEST_UNSET_MTL4").is_some() {
+            bits |= 1 << 3;
+        }
+        if std::env::var_os("MACBOX_TEST_DISABLE_MSC").is_some() {
+            bits |= 1 << 4;
+        }
+        return bits;
     }
+    #[cfg(not(test))]
     0
 }
 
