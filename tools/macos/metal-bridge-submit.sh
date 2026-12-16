@@ -4841,11 +4841,37 @@ static NTSTATUS poll_mouse(void *p)
 enum { GAMEPAD_SLOTS = 4 };
 static GCController *gamepad_slots[GAMEPAD_SLOTS];
 
+// Core Haptics levels below about 10% cannot be felt on a DualSense (measured:
+// 5% and less nothing, 10% and more felt), and titles often set levels that
+// low. A motor that is on therefore starts at a floor: speed x (0 to 1) plays
+// at floor + (1 - floor) * x, and 0 stays off.
+// tools/macos/tests/pad-haptics-floor.sh tests these two functions.
+static float gamepad_rumble_level(u64 speed, float base)
+{
+    if (!speed) return 0.0f;
+    if (speed > UINT16_MAX) speed = UINT16_MAX;
+    return base + (1.0f - base) * ((float)speed / UINT16_MAX);
+}
+
+// The floor from `MACBOX_PAD_RUMBLE_FLOOR` (`v`, NULL if unset): a fraction
+// up to 0.5, 0 for none. Anything else gives the default, 0.10 for a
+// DualSense (the only pad measured) and 0 for others.
+static float gamepad_rumble_floor_parse(const char *v, BOOL dualsense)
+{
+    const float fallback = dualsense ? 0.10f : 0.0f;
+    if (!v) return fallback;
+    char *end = NULL;
+    const double f = strtod(v, &end);
+    if (end == v || *end || !isfinite(f) || f < 0.0) return fallback;
+    return f < 0.5 ? (float)f : 0.5f;
+}
+
 struct gamepad_motor {
     CHHapticEngine *__strong engine;
     id<CHHapticPatternPlayer> __strong player;
     NSTimeInterval start_time;
     u64 speed;
+    float floor;  // of the controller last given this motor's slot
 };
 static struct gamepad_motor gamepad_motors[GAMEPAD_SLOTS][2];
 
@@ -4883,7 +4909,7 @@ static BOOL play_gamepad_motor(struct gamepad_motor *motor, BOOL start)
         ? motor->start_time : CHHapticTimeImmediate;
     CHHapticDynamicParameter *level = [[CHHapticDynamicParameter alloc]
         initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
-        value:(float)motor->speed / UINT16_MAX relativeTime:0];
+        value:gamepad_rumble_level(motor->speed, motor->floor) relativeTime:0];
     return [motor->player sendParameters:@[level] atTime:time error:nil];
 }
 
@@ -5271,6 +5297,26 @@ static void gamepad_haptics_rumble(u64 slot, GCController *controller, u64 low, 
     GCDeviceHaptics *haptics = controller.haptics;
     if (!haptics) return;
     struct gamepad_motor *motors = gamepad_motors[slot];
+    // Taken from the controller on every call, as slots are reused when
+    // pads are swapped; a playing motor uses it from its next speed change.
+    static float floors[2];  // other pads, DualSense
+    static BOOL floors_read;
+    if (!floors_read) {
+        floors_read = YES;
+        const char *v = getenv("MACBOX_PAD_RUMBLE_FLOOR");
+        floors[0] = gamepad_rumble_floor_parse(v, NO);
+        floors[1] = gamepad_rumble_floor_parse(v, YES);
+    }
+    const BOOL dualsense = [controller.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]];
+    const float base = floors[dualsense ? 1 : 0];
+    motors[0].floor = motors[1].floor = base;
+    static uint32_t said;
+    if (base > 0.0f && (low || high) && !(said & (1u << slot))) {
+        said |= 1u << slot;
+        fprintf(stderr, "macbox_metal: gamepad slot %llu: rumble starts at %.0f%% on this pad, "
+                "so faint levels can be felt (MACBOX_PAD_RUMBLE_FLOOR)\n",
+                (unsigned long long)slot, base * 100.0);
+    }
     NSSet<GCHapticsLocality> *localities = haptics.supportedLocalities;
     if ([localities containsObject:GCHapticsLocalityLeftHandle] &&
         [localities containsObject:GCHapticsLocalityRightHandle]) {

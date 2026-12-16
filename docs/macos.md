@@ -160,6 +160,7 @@ This table lists the most used variables. The full reference, checked against th
 | `MACBOX_MOUSE_SENS=<float>` | Mouse-to-right-stick sensitivity multiplier (default `1.0`, clamped to `0.1`–`8`; values below `0.1` are read as the old per-delta scale and divided by `0.025`) |
 | `MACBOX_ONE_PAD=1` | The title sees one pad that is always there, the keyboard's stand-in, fed by the keyboard, the mouse and every controller (the buttons of all; of each stick axis and trigger, the one pushed furthest), so keyboard and controller work at the same time (`./macbox.sh --one-pad`). Without it the stand-in is there only while no connected controller has reported input, and a title that keeps to the pad it started with can lose it when a controller comes on. The cost: the controllers are no longer pads of their own, so two controllers are one player; the title's rumble goes to every controller. The log says `one pad: the title sees one pad ...` when it is on. Default off |
 | `MACBOX_PAD_USB_RUMBLE=0` | Leave a wired (USB) Xbox controller's rumble to Core Haptics, which does not reach the pad, instead of writing it to the pad's HID device (see Controllers). Default on |
+| `MACBOX_PAD_RUMBLE_FLOOR=<fraction>` | The level a motor that is on starts at, for controllers that take rumble through Core Haptics: a level `x` the title sets plays at `floor + (1 - floor) * x`, and 0 stays off. `0` to `0.5`, `0` turns it off; default `0.10` on a DualSense, `0` on other controllers (see Controllers) |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_KEYS_FILE=<path>` | Timed key presses read from a file in the `MACBOX_KEYS` format (commas or new lines). Each change to the file starts its timing again, so a script can drive a running title without focusing its window. |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
@@ -250,6 +251,14 @@ motors may be swapped between pads. `tools/macos/tests/pad-usb-rumble.sh`
 checks the packet, the shape and the matching; with `--probe` it runs the
 same code on a connected wired pad (a 0.5 s pulse, 4 s of constant rumble,
 stop).
+Rumble levels a title sets below about 10% cannot be felt on a DualSense
+(measured: 5% and less nothing, 10% and more felt), and titles often set levels
+that low. So on a DualSense a motor that is on starts at 10%: a level `x` plays
+at `0.1 + 0.9 * x`, and 0 still stops it. The log says `rumble starts at 10%`
+once per slot. `MACBOX_PAD_RUMBLE_FLOOR` sets that starting level (`0` to `0.5`)
+for every controller that rumbles through Core Haptics; `0` turns it off. Only
+the DualSense was measured, so other controllers have no floor by default.
+`tools/macos/tests/pad-haptics-floor.sh` checks the levels and the variable.
 A title profile (`MACBOX_TITLE_HOOKS`) with a `[pad_effects]` section also passes
 the title's adaptive trigger and light bar effects on to a DualSense;
 `MACBOX_PAD_EFFECTS=0` leaves them out.

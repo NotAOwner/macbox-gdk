@@ -2536,3 +2536,15 @@ These `MACBOX_*` names occur in the source but are not read from the environment
 - `MACBOX_TEST_OTHER_SWITCH`: A string passed to the cached opt-in helper in a unit test, after the cache has already been filled under another name, to prove that the cached answer is returned without reading a second variable. It is never looked up in the environment.
 - `MACBOX_TRACK_BUFFER_ONLY`: Nothing in this repository reads it. The name appears only in comments as another code line's name for the behaviour that this repository exposes as MACBOX_NMT_PAGES=heaps.
 - `MACBOX_VIEW_THREADS`: Appears only in a module comment as the name an upstream project uses for the idea behind MACBOX_HEAP_SYNC_THREADS; no code here reads it.
+
+### `MACBOX_METAL_ATLAS_CHECK_KB`
+
+Sets the per-frame byte budget in KiB for checking small untracked atlases. The default is 4096. Set to 0 to use ordinary rotating checks.
+
+- **Read in** `crates/gdk-gpu/src/metal/texture.rs`
+
+### `MACBOX_HIDE_WIRES`
+
+Set to `1` to skip opaque, multi-target scene draws classified as conservative rasterization. This diagnostic can hide other geometry and is off by default.
+
+- **Read in** `crates/gdk-gpu/src/list/metal.rs`

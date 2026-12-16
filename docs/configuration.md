@@ -2,7 +2,7 @@
 
 Every launcher flag and `MACBOX_*` environment variable, checked against the code that reads it. The reference is split by who needs it:
 
-- **This file:** how settings are applied, the `macbox.sh` launcher (commands, presets, flags), what `tools/macos/run.sh` sets on its own, and the 105 settings someone running a title may reasonably change.
+- **This file:** how settings are applied, the `macbox.sh` launcher (commands, presets, flags), what `tools/macos/run.sh` sets on its own, and the settings someone running a title may reasonably change.
 - **[configuration-diagnostics.md](configuration-diagnostics.md):** 89 variables for logging, profiling, capture and debugging.
 - **[configuration-experimental.md](configuration-experimental.md):** 254 switches that change how the runtime works (opt-in trials, A/B switches, kill switches for a fix), plus the 63 variables that only scripts and tests use.
 
@@ -742,15 +742,6 @@ With `1`, the runtime leaves the operating system its default choice about throt
 - **Notes:** Independently of this switch the process always opts out of timer-resolution throttling and requests 1 ms timers. The setting is made through the Windows process power-throttling API; Not established from the code: what effect that call has under Wine on macOS.
 - **Read in:** `crates/gdk-hle/src/runtime.rs`
 
-### `MACBOX_GAME_MODE`
-
-With 0, run.sh does not touch macOS Game Mode. Otherwise, if the `gamepolicyctl` tool is found and the Game Mode policy is currently `automatic`, run.sh sets it to `on` for the run and back to `auto` when the last session using the Wine prefix exits.
-
-- **Values:** 0 turns it off; unset, empty or any other value leaves it on
-- **When unset:** On: run.sh tries to switch macOS Game Mode on for the run.
-- **Notes:** Nothing happens when `gamepolicyctl` is not installed (it is looked up on PATH, in Xcode and in the Command Line Tools) or when the current policy is not `automatic`.
-- **Read in:** `tools/macos/run.sh`
-
 ### `MACBOX_GRAPHICS_BUDGET_MS`
 
 Sets how long per frame, during gameplay (after the first 300 frames), the title may wait for a graphics pipeline (other than full-screen passes) that is still compiling. Setting it also allows a draw to be skipped when that budget runs out, as MACBOX_PIPELINE_SKIP=1 does.
@@ -1072,6 +1063,18 @@ With an off value, the title's extra controller effects (adaptive trigger resist
 - **When unset:** On, when the title-hooks profile has a `[pad_effects]` section; without that section there is nothing to pass on.
 - **Notes:** Needs MACBOX_TITLE_HOOKS with a matching profile that names where the title hands over these effects; the hook is refused (with a warning) if the profile's slot does not hold the expected function.
 - **Read in:** `apps/gdk-run/src/pad_effects.rs`
+
+### `MACBOX_PAD_RUMBLE_FLOOR`
+
+Core Haptics maps a nonzero motor speed x to floor + (1 − floor) × x. Zero still stops the motor. The default floor is 0.10 on DualSense and 0 elsewhere. Set a value from 0 to 0.5. Zero disables the floor.
+
+- **Read in** `tools/macos/metal-bridge-submit.sh`
+
+### `MACBOX_PAD_USB_RUMBLE`
+
+Set to `0` or `off` to disable USB HID rumble for wired Xbox controllers. By default supported devices use HID with Core Haptics as fallback. See [controller matching limits](macos.md#controllers).
+
+- **Read in** `tools/macos/metal-bridge-submit.sh`
 
 ### `MACBOX_PAD_RUMBLE`
 
