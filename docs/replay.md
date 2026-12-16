@@ -92,9 +92,10 @@ submissions it still made, which replays (without the picture to compare
 with); one that is ended from outside during the first submission leaves
 none.
 
-Where the build has `MACBOX_NO_HANG_WATCHDOG=1` (docs/macos.md), set it for
-a recording run: the title's own watchdog ends it after 30 checks a second
-apart without a finished frame, and a capture of some 15 GB written to an
+No switch in this tree turns the title's own watchdog off
+(`MACBOX_NO_HANG_WATCHDOG`, named here before, is read by no code). Mind it
+in a recording run: the watchdog ends the run after 30 checks a second apart
+without a finished frame, and a capture of some 15 GB written to an
 external drive can take that long.
 
 ## Running it
