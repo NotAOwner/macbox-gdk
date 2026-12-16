@@ -608,20 +608,28 @@ impl Rearm {
                     Some(Stage::Rest)
                 }
                 Stage::Watching if off_rest(&pad) && still >= secs(REARM_STILL) => {
-                    let rumble = match s.rumble {
-                        Some((at, low, high)) => format!(
-                            "rumble {:.2} {:.2} set {:.1} s ago",
-                            f32::from(low) / 65535.0,
-                            f32::from(high) / 65535.0,
-                            secs(now.saturating_sub(at))
-                        ),
-                        None => "no rumble set".into(),
-                    };
-                    tracing::info!(
-                        "pad frozen: pad {slot} packet {packet} unchanged for {still:.1} s while off rest ({}; {rumble}); re-arming the read (XInputEnable off and on)",
-                        describe(&pad)
-                    );
-                    Some(Stage::Rearmed)
+                    if s.second_seen && s.second.is_some() && gone.is_none() {
+                        // The second XInput module is alive and agrees (not ahead, not gone):
+                        // holding a trigger or stick steady for 3 s does not warrant a
+                        // disruptive `XInputEnable(0/1)` reset. Move to `Kept` so `ahead`,
+                        // `gone`, `hung`, or `MACBOX_PAD_STALE_REST` still fire immediately.
+                        Some(Stage::Kept)
+                    } else {
+                        let rumble = match s.rumble {
+                            Some((at, low, high)) => format!(
+                                "rumble {:.2} {:.2} set {:.1} s ago",
+                                f32::from(low) / 65535.0,
+                                f32::from(high) / 65535.0,
+                                secs(now.saturating_sub(at))
+                            ),
+                            None => "no rumble set".into(),
+                        };
+                        tracing::info!(
+                            "pad frozen: pad {slot} packet {packet} unchanged for {still:.1} s while off rest ({}; {rumble}); re-arming the read (XInputEnable off and on)",
+                            describe(&pad)
+                        );
+                        Some(Stage::Rearmed)
+                    }
                 }
                 Stage::Rearmed if waited => {
                     if let Some(e) = gone {
@@ -782,16 +790,8 @@ impl PadRearm {
         if !self.on() {
             return main.flatten().map(|(pad, _)| pad);
         }
-        let second = match self.helper.as_ref().and_then(helper::Helper::second) {
-            Some(get) if main != Some(None) => {
-                let mut state =
-                    windows_sys::Win32::UI::Input::XboxController::XINPUT_STATE::default();
-                // SAFETY: the second module's `XInputGetState`, room for the state.
-                match unsafe { get(slot as u32, &mut state) } {
-                    0 => Probe::Reading(super::host::convert(&state.Gamepad), state.dwPacketNumber),
-                    e => Probe::Error(e),
-                }
-            }
+        let second = match self.helper.as_ref() {
+            Some(helper) if main != Some(None) => helper.probe(slot),
             _ => Probe::Off,
         };
         let shown = self.rearm.slot(slot, main, second, now);
@@ -804,11 +804,12 @@ impl PadRearm {
     }
 }
 
-/// The thread that re-arms XInput's reads and holds the second module.
+/// The thread that re-arms XInput's reads and holds the second module's
+/// background poller (never blocking `hub.source` or the title's main thread).
 #[cfg(windows)]
 mod helper {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, OnceLock, mpsc};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -816,16 +817,33 @@ mod helper {
         XINPUT_STATE, XInputEnable, XInputGetState,
     };
 
+    use super::{PADS, Probe};
+
     pub(super) type GetState = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
 
     /// Modules with an XInput of their own in Wine (`PARENTSRC` of
     /// `xinput1_3`); ours is `xinput1_4.dll`.
     const SECOND: [&str; 3] = ["xinput1_3.dll", "xinput1_2.dll", "xinput1_1.dll"];
+    const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
+    const SECOND_POLL_INTERVAL: Duration = Duration::from_millis(4);
 
     pub(super) struct Helper {
         requests: mpsc::Sender<()>,
         finished: Arc<AtomicU64>,
-        second: Arc<OnceLock<Option<GetState>>>,
+        second_ready: Arc<AtomicBool>,
+        second_probes: Arc<Mutex<[Probe; PADS]>>,
+    }
+
+    fn poll_second_slot(get: GetState, slot: usize) -> Probe {
+        let mut state = XINPUT_STATE::default();
+        // SAFETY: the second module's `XInputGetState`, room for the state.
+        match unsafe { get(slot as u32, &mut state) } {
+            0 => Probe::Reading(
+                super::super::host::convert(&state.Gamepad),
+                state.dwPacketNumber,
+            ),
+            e => Probe::Error(e),
+        }
     }
 
     /// The second module's `XInputGetState`; its first call starts its read
@@ -865,8 +883,13 @@ mod helper {
         pub(super) fn start() -> std::io::Result<Helper> {
             let (requests, asked) = mpsc::channel::<()>();
             let finished = Arc::new(AtomicU64::new(0));
-            let second = Arc::new(OnceLock::new());
-            let (done, module) = (finished.clone(), second.clone());
+            let second_ready = Arc::new(AtomicBool::new(false));
+            let second_probes = Arc::new(Mutex::new([Probe::Off; PADS]));
+            let (done, ready, probes) = (
+                finished.clone(),
+                second_ready.clone(),
+                second_probes.clone(),
+            );
             std::thread::Builder::new()
                 .name("pad rearm".into())
                 .spawn(move || {
@@ -886,7 +909,70 @@ mod helper {
                         XInputGetState(0, &mut prime);
                     }
                     std::thread::sleep(Duration::from_secs(1));
-                    let _ = module.set(load_second());
+                    if let Some(get) = load_second() {
+                        let initial: [Probe; PADS] =
+                            std::array::from_fn(|slot| poll_second_slot(get, slot));
+                        {
+                            let mut guard = probes.lock().unwrap_or_else(|e| e.into_inner());
+                            *guard = initial;
+                        }
+                        let poll_probes = probes.clone();
+                        match std::thread::Builder::new()
+                            .name("pad second".into())
+                            .spawn(move || {
+                                let mut empty_until: [Option<Instant>; PADS] = [None; PADS];
+                                for (slot, &probe) in initial.iter().enumerate() {
+                                    if matches!(probe, Probe::Error(_)) {
+                                        empty_until[slot] =
+                                            Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                                    }
+                                }
+                                loop {
+                                    std::thread::sleep(SECOND_POLL_INTERVAL);
+                                    let now = Instant::now();
+                                    let mut snap = [Probe::Off; PADS];
+                                    let mut updated = [false; PADS];
+                                    for slot in 0..PADS {
+                                        if empty_until[slot].is_some_and(|u| now < u) {
+                                            continue;
+                                        }
+                                        let probe = poll_second_slot(get, slot);
+                                        match probe {
+                                            Probe::Reading(_, _) => empty_until[slot] = None,
+                                            Probe::Error(_) => {
+                                                empty_until[slot] =
+                                                    Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                                            }
+                                            Probe::Off => {}
+                                        }
+                                        snap[slot] = probe;
+                                        updated[slot] = true;
+                                    }
+                                    if updated.iter().any(|&u| u) {
+                                        let mut guard = poll_probes
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        for slot in 0..PADS {
+                                            if updated[slot] {
+                                                guard[slot] = snap[slot];
+                                            }
+                                        }
+                                    }
+                                }
+                            }) {
+                            Ok(_) => {
+                                ready.store(true, Ordering::Release);
+                            }
+                            Err(error) => {
+                                *probes.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    [Probe::Off; PADS];
+                                tracing::warn!(
+                                    %error,
+                                    "pad rearm: second-module poller thread failed to start; disabling second-module probes"
+                                );
+                            }
+                        }
+                    }
                     // `XInputEnable(TRUE)` issues each pad's next read from
                     // this thread, and Wine cancels the reads of a thread
                     // that ends: this one never does.
@@ -912,7 +998,8 @@ mod helper {
             Ok(Helper {
                 requests,
                 finished,
-                second,
+                second_ready,
+                second_probes,
             })
         }
 
@@ -920,8 +1007,16 @@ mod helper {
             self.finished.load(Ordering::Acquire)
         }
 
-        pub(super) fn second(&self) -> Option<GetState> {
-            self.second.get().copied().flatten()
+        pub(super) fn probe(&self, slot: usize) -> Probe {
+            if !self.second_ready.load(Ordering::Acquire) {
+                return Probe::Off;
+            }
+            self.second_probes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(slot)
+                .copied()
+                .unwrap_or(Probe::Off)
         }
 
         pub(super) fn rearm(&self) {
@@ -1307,25 +1402,42 @@ mod tests {
 
     #[test]
     fn a_trigger_held_still_is_rearmed_once_and_keeps_reading_held() {
+        // 1. With a live agreeing second module: holding a trigger steady skips
+        // disruptive `XInputEnable(0/1)` and transitions cleanly to `Kept`.
         let mut rearm = Rearm::default();
         let main = Some((held(), 73));
         let second = Probe::Reading(held(), 9);
         let (asked, shown) = run(&mut rearm, 0, REARM_STILL - 10_000, main, second);
         assert_eq!((asked, shown), (0, Some(held())), "not before REARM_STILL");
         let (asked, shown) = run(&mut rearm, REARM_STILL - 10_000, 60 * S, main, second);
-        assert_eq!(asked, 1, "one re-arm per still spell");
+        assert_eq!(asked, 0, "agreeing second module avoids spurious re-arm");
         assert_eq!(shown, Some(held()), "the second module agrees: kept");
         assert_eq!(rearm.slots[0].stage, Stage::Kept);
-        // Let go: a new packet, back to watching.
+        // If our module actually froze while kept, newer input in `second` still
+        // takes over immediately and triggers 1 re-arm.
+        let let_go = Probe::Reading(PadState::default(), 10);
+        let (asked, shown) = run(&mut rearm, 60 * S, 61 * S, main, let_go);
+        assert_eq!((asked, shown), (1, Some(PadState::default())));
+        assert_eq!(rearm.slots[0].stage, Stage::Second);
+        // Ours moves again: back to watching.
         let (asked, shown) = run(
             &mut rearm,
-            60 * S,
             61 * S,
+            62 * S,
             Some((PadState::default(), 74)),
-            second,
+            let_go,
         );
         assert_eq!((asked, shown), (0, Some(PadState::default())));
         assert_eq!(rearm.slots[0].stage, Stage::Watching);
+
+        // 2. Without a second module (`Probe::Off`): still re-arms once per spell.
+        let mut rearm = Rearm::default();
+        let (asked, shown) = run(&mut rearm, 0, REARM_STILL - 10_000, main, Probe::Off);
+        assert_eq!((asked, shown), (0, Some(held())), "not before REARM_STILL");
+        let (asked, shown) = run(&mut rearm, REARM_STILL - 10_000, 60 * S, main, Probe::Off);
+        assert_eq!(asked, 1, "one re-arm per still spell without second module");
+        assert_eq!(shown, Some(held()));
+        assert_eq!(rearm.slots[0].stage, Stage::Kept);
     }
 
     #[test]
@@ -1462,14 +1574,14 @@ mod tests {
     fn a_rearm_that_never_returns_stops_asking_and_rests_the_pad() {
         let mut rearm = Rearm::default();
         let main = Some((held(), 78));
-        let second = Probe::Reading(held(), 9);
         let mut t = 0;
         while !rearm.take_wanted(t) {
             assert!(rearm.may_ask(rearm.asked, t));
-            rearm.slot(0, Some(main), second, t);
+            rearm.slot(0, Some(main), Probe::Off, t);
             t += 8_000;
         }
         // The helper never finishes.
+        let second = Probe::Reading(held(), 9);
         let mut shown = None;
         while t < 20 * S {
             assert!(rearm.asked == 1 && !rearm.take_wanted(t));
