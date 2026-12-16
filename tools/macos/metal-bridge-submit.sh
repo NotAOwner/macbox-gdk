@@ -4957,6 +4957,330 @@ static void set_gamepad_motor(struct gamepad_motor *motor, GCDeviceHaptics *hapt
     }
 }
 
+// A wired Xbox controller: GameController offers it haptics with every
+// locality and Core Haptics takes every call, yet Apple's driver sends the
+// pad nothing, so the title's rumble would be lost (and SDL's Xbox driver
+// does not take wired pads on macOS, so XInput cannot reach it either). The
+// driver publishes the pad as an IOHIDDevice whose reports are the
+// controller's own packets, with the packet's command byte as the report id.
+// It declares output report 1 of 12 bytes and sends a report-1 buffer as it
+// is, so a 13-byte rumble packet written as report 1 reaches the motors; the
+// rumble command's own id (9) is refused. The device is recognised by that
+// shape (USB transport, gamepad usage, the pass-through driver among its
+// classes, output report 1 of 12 bytes), never by vendor or product ids: if a
+// future macOS changes it, nothing matches and Core Haptics is used as
+// before. `MACBOX_PAD_USB_RUMBLE=0` turns this path off.
+// tools/macos/tests/pad-usb-rumble.sh tests the pure part below and, with
+// --probe, runs the whole path on a connected pad.
+enum { PAD_USB_PACKET = 13 };
+// A packet runs for a time it carries and the pad then stops by itself. A
+// process that dies with a motor on must not leave it running, so each packet
+// asks for 1.5 s (in the packet's 10 ms units) and is sent again every second
+// while a motor is on; a dead process's pad falls silent within 1.5 s.
+static const uint8_t pad_usb_run_ticks = 150;
+static const double pad_usb_refresh_seconds = 1.0;
+
+// A motor speed (0 to 65535) as the packet's level (0 to 100), rounded; a
+// motor the title turns on never gets level 0.
+static uint8_t pad_usb_level(u64 speed)
+{
+    if (!speed) return 0;
+    if (speed > UINT16_MAX) speed = UINT16_MAX;
+    const u64 level = (speed * 100 + UINT16_MAX / 2) / UINT16_MAX;
+    return level ? (uint8_t)level : 1;
+}
+
+// The rumble packet: command 9, no options, sequence number 0, 9 bytes of
+// payload. The pad drops a packet whose counted sequence number is not newer
+// than one it has seen; 0 is always taken. Payload: a reserved byte, the motor
+// mask (both triggers, both handles), the left and right trigger motors (0:
+// the title's rumble has none), the strong (low-frequency, left) and the weak
+// (high-frequency, right) motor, the run time, a start delay, and the runs
+// after the first. Both levels 0 with run time 0 stops the motors at once.
+static void pad_usb_packet(uint8_t p[PAD_USB_PACKET], u64 low, u64 high)
+{
+    const uint8_t strong = pad_usb_level(low), weak = pad_usb_level(high);
+    const uint8_t packet[PAD_USB_PACKET] = {
+        0x09, 0x00, 0x00, 0x09,
+        0x00, 0x0f, 0, 0, strong, weak, strong || weak ? pad_usb_run_ticks : 0, 0, 0,
+    };
+    memcpy(p, packet, sizeof packet);
+}
+
+// The bits that a HID report descriptor gives output report `id`, or -1 for a
+// descriptor this short reader does not follow (push, pop, long items) or one
+// that is cut short.
+static long pad_usb_output_bits(const uint8_t *d, size_t n, u64 id)
+{
+    u64 report = 0, size = 0, count = 0, bits = 0;
+    for (size_t i = 0; i < n;) {
+        const uint8_t item = d[i];
+        const size_t len = (item & 3) == 3 ? 4 : item & 3;
+        if (item == 0xfe || i + 1 + len > n) return -1;
+        u64 v = 0;
+        for (size_t k = 0; k < len; k++) v |= (u64)d[i + 1 + k] << (8 * k);
+        switch (item & 0xfc) {
+        case 0x84: report = v; break;           // report id
+        case 0x74: size = v; break;             // report size
+        case 0x94: count = v; break;            // report count
+        case 0xa4: case 0xb4: return -1;        // push, pop
+        case 0x90:                              // output
+            if (report == id) bits += size * count;
+            if (bits > 1u << 20) return -1;
+            break;
+        }
+        i += 1 + len;
+    }
+    return (long)bits;
+}
+
+// Whether an IOHIDDevice's registry properties have the shape described
+// above. Each argument is the property as the registry gives it (any type).
+static BOOL pad_usb_shape(id transport, id usage_page, id usage, id classes, id descriptor)
+{
+    if (![transport isKindOfClass:[NSString class]] || ![transport isEqualToString:@"USB"]) return NO;
+    if (![usage_page isKindOfClass:[NSNumber class]] || [usage_page unsignedLongLongValue] != 1) return NO;
+    if (![usage isKindOfClass:[NSNumber class]] || [usage unsignedLongLongValue] != 5) return NO;
+    if (![classes isKindOfClass:[NSArray class]] || ![classes containsObject:@"XboxHIDDevice"]) return NO;
+    if (![descriptor isKindOfClass:[NSData class]]) return NO;
+    NSData *data = descriptor;
+    return pad_usb_output_bits(data.bytes, data.length, 1) == 8 * (PAD_USB_PACKET - 1);
+}
+
+// GameController has no public link from a controller to its HID device. A
+// wired Xbox pad's extended gamepad is a GCXboxGamepad whose vendorName is
+// the HID device's product name. `names` holds, in GameController's order,
+// each controller's vendorName if its gamepad is a GCXboxGamepad (NSNull
+// otherwise); `products`, the product names of the devices of the right
+// shape in location id order. The k-th controller of a name takes the k-th
+// device of that name, and only if both have as many: a pad of the same name
+// on another transport has no device, and the slot keeps Core Haptics. Exact
+// with one wired pad; with several identical wired pads the two orders need
+// not agree, and their motors may be swapped between pads.
+// Returns the index into `products`, or -1.
+static long pad_usb_pair(NSArray *names, NSUInteger which, NSArray *products)
+{
+    if (which >= names.count) return -1;
+    id name = names[which];
+    NSUInteger rank = 0, controllers = 0;
+    for (NSUInteger i = 0; i < names.count; i++) {
+        if (![names[i] isEqual:name]) continue;
+        if (i < which) rank++;
+        controllers++;
+    }
+    long found = -1;
+    NSUInteger devices = 0;
+    for (NSUInteger i = 0; i < products.count; i++) {
+        if (![products[i] isEqual:name]) continue;
+        if (devices++ == rank) found = (long)i;
+    }
+    return devices == controllers ? found : -1;
+}
+
+static void gamepad_haptics_rumble(u64 slot, GCController *controller, u64 low, u64 high);
+
+// Per slot, only on the haptics queue: IOHIDDeviceSetReport is synchronous
+// with no timeout, so it never runs on the title's thread.
+struct pad_usb {
+    GCController *__weak controller; // the controller `device` was looked up for
+    BOOL looked;
+    IOHIDDeviceRef device;           // open; NULL: the slot uses Core Haptics
+    u64 entry;                       // its registry entry id
+    u64 low, high;                   // the speeds the pad is running
+    dispatch_source_t timer;         // resends them while a motor is on
+};
+static struct pad_usb pad_usb_slots[GAMEPAD_SLOTS];
+// Registry entry ids of devices a write failed on: never used again.
+static NSMutableSet<NSNumber *> *pad_usb_failed;
+
+static BOOL pad_usb_off(void)
+{
+    static dispatch_once_t once;
+    static BOOL off;
+    dispatch_once(&once, ^{
+        const char *v = getenv("MACBOX_PAD_USB_RUMBLE");
+        off = v && (!strcmp(v, "0") || !strcmp(v, "off"));
+    });
+    return off;
+}
+
+static IOReturn pad_usb_write(struct pad_usb *s, u64 low, u64 high)
+{
+    uint8_t packet[PAD_USB_PACKET];
+    pad_usb_packet(packet, low, high);
+    return IOHIDDeviceSetReport(s->device, kIOHIDReportTypeOutput, 1, packet, sizeof packet);
+}
+
+// The opened HID device of `controller`, or NULL.
+static IOHIDDeviceRef pad_usb_find(GCController *controller, u64 *entry)
+{
+    if (![controller.extendedGamepad isKindOfClass:[GCXboxGamepad class]]) return NULL;
+    NSMutableArray *names = [NSMutableArray array];
+    NSUInteger which = NSNotFound;
+    for (GCController *c in [GCController controllers]) {
+        if (!c.extendedGamepad) continue;
+        if (c == controller) which = names.count;
+        NSString *name = [c.extendedGamepad isKindOfClass:[GCXboxGamepad class]] ? c.vendorName : nil;
+        [names addObject:name ?: (id)[NSNull null]];
+    }
+    if (which == NSNotFound) return NULL;
+
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(kIOHIDDeviceKey), &it) != KERN_SUCCESS)
+        return NULL;
+    NSMutableArray<NSArray *> *found = [NSMutableArray array]; // location, product, entry id
+    for (io_service_t service; (service = IOIteratorNext(it));) {
+        id (^property)(const char *) = ^id(const char *key) {
+            CFStringRef k = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+            id v = CFBridgingRelease(IORegistryEntryCreateCFProperty(service, k, kCFAllocatorDefault, 0));
+            CFRelease(k);
+            return v;
+        };
+        id product = property(kIOHIDProductKey), location = property(kIOHIDLocationIDKey);
+        uint64_t entry_id = 0;
+        if (pad_usb_shape(property(kIOHIDTransportKey), property(kIOHIDPrimaryUsagePageKey),
+                          property(kIOHIDPrimaryUsageKey), property("IOUserClasses"),
+                          property(kIOHIDReportDescriptorKey))
+            && [product isKindOfClass:[NSString class]]
+            && IORegistryEntryGetRegistryEntryID(service, &entry_id) == KERN_SUCCESS) {
+            [found addObject:@[[location isKindOfClass:[NSNumber class]] ? location : @0, product, @(entry_id)]];
+        }
+        IOObjectRelease(service);
+    }
+    IOObjectRelease(it);
+    [found sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) { return [a[0] compare:b[0]]; }];
+    NSMutableArray *products = [NSMutableArray array];
+    for (NSArray *f in found) [products addObject:f[1]];
+    const long index = pad_usb_pair(names, which, products);
+    if (index < 0) return NULL;
+    NSNumber *chosen = found[(NSUInteger)index][2];
+    if ([pad_usb_failed containsObject:chosen]) return NULL;
+
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
+        IORegistryEntryIDMatching(chosen.unsignedLongLongValue));
+    if (!service) return NULL;
+    IOHIDDeviceRef device = IOHIDDeviceCreate(kCFAllocatorDefault, service);
+    IOObjectRelease(service);
+    if (!device) return NULL;
+    // Not seized: GameController keeps reading the pad.
+    if (IOHIDDeviceOpen(device, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
+        CFRelease(device);
+        return NULL;
+    }
+    *entry = chosen.unsignedLongLongValue;
+    return device;
+}
+
+// Lets go of the slot's device, stopping its motors first if asked.
+static void pad_usb_release(struct pad_usb *s, BOOL stop)
+{
+    if (s->timer) dispatch_source_cancel(s->timer);
+    s->timer = nil;
+    if (s->device) {
+        if (stop && (s->low || s->high)) pad_usb_write(s, 0, 0);
+        IOHIDDeviceClose(s->device, kIOHIDOptionsTypeNone);
+        CFRelease(s->device);
+        s->device = NULL;
+    }
+    s->low = s->high = 0;
+}
+
+// A write failed: the device is not used again (a later macOS may have
+// changed the driver), and the slot goes back to Core Haptics.
+static void pad_usb_fail(u64 slot, struct pad_usb *s, IOReturn r)
+{
+    fprintf(stderr, "macbox_metal: gamepad slot %llu: rumble write to the USB HID device failed (0x%x), "
+            "using Core Haptics for this pad\n", (unsigned long long)slot, (unsigned)r);
+    if (!pad_usb_failed) pad_usb_failed = [NSMutableSet set];
+    [pad_usb_failed addObject:@(s->entry)];
+    pad_usb_release(s, NO);
+}
+
+// Resends the running speeds a second after the last packet, before its run
+// time ends, so the motors keep turning while the title wants them to.
+static void pad_usb_keep(u64 slot, struct pad_usb *s)
+{
+    if (!s->timer) {
+        s->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gamepad_haptics_queue());
+        dispatch_source_set_event_handler(s->timer, ^{
+            struct pad_usb *t = &pad_usb_slots[slot];
+            if (!t->device || !(t->low || t->high)) return;
+            const IOReturn r = pad_usb_write(t, t->low, t->high);
+            if (r == kIOReturnSuccess) return;
+            GCController *controller = t->controller;
+            const u64 low = t->low, high = t->high;
+            pad_usb_fail(slot, t, r);
+            if (controller) gamepad_haptics_rumble(slot, controller, low, high);
+        });
+        dispatch_resume(s->timer);
+    }
+    const int64_t every = (int64_t)(pad_usb_refresh_seconds * NSEC_PER_SEC);
+    dispatch_source_set_timer(s->timer, dispatch_time(DISPATCH_TIME_NOW, every), (uint64_t)every, NSEC_PER_SEC / 20);
+}
+
+// Sends `slot`'s rumble to its controller's USB HID device. NO if it has
+// none (or a write just failed): the caller uses Core Haptics.
+static BOOL pad_usb_rumble(u64 slot, GCController *controller, u64 low, u64 high)
+{
+    if (pad_usb_off() || slot >= GAMEPAD_SLOTS) return NO;
+    struct pad_usb *s = &pad_usb_slots[slot];
+    if (!s->looked || s->controller != controller) {
+        pad_usb_release(s, YES);
+        s->controller = controller;
+        s->looked = YES;
+        s->device = pad_usb_find(controller, &s->entry);
+        static uint32_t said;
+        if (s->device && !(said & (1u << slot))) {
+            said |= 1u << slot;
+            fprintf(stderr, "macbox_metal: gamepad slot %llu: rumble goes to the pad's USB HID device "
+                    "(Core Haptics does not reach a wired Xbox controller)\n", (unsigned long long)slot);
+        }
+    }
+    if (!s->device) return NO;
+    if (pad_usb_level(low) == pad_usb_level(s->low) && pad_usb_level(high) == pad_usb_level(s->high))
+        return YES;
+    const IOReturn r = pad_usb_write(s, low, high);
+    if (r != kIOReturnSuccess) {
+        pad_usb_fail(slot, s, r);
+        return NO;
+    }
+    s->low = low;
+    s->high = high;
+    if (low || high) {
+        pad_usb_keep(slot, s);
+    } else if (s->timer) {
+        dispatch_source_cancel(s->timer);
+        s->timer = nil;
+    }
+    return YES;
+}
+
+// The slot's controller changed, went away, or the process ends: stop the
+// motors and look the device up again for the next controller.
+static void pad_usb_stop(u64 slot)
+{
+    if (slot >= GAMEPAD_SLOTS) return;
+    struct pad_usb *s = &pad_usb_slots[slot];
+    pad_usb_release(s, YES);
+    s->controller = nil;
+    s->looked = NO;
+}
+
+static void gamepad_haptics_rumble(u64 slot, GCController *controller, u64 low, u64 high)
+{
+    GCDeviceHaptics *haptics = controller.haptics;
+    if (!haptics) return;
+    struct gamepad_motor *motors = gamepad_motors[slot];
+    NSSet<GCHapticsLocality> *localities = haptics.supportedLocalities;
+    if ([localities containsObject:GCHapticsLocalityLeftHandle] &&
+        [localities containsObject:GCHapticsLocalityRightHandle]) {
+        set_gamepad_motor(&motors[0], haptics, GCHapticsLocalityLeftHandle, low);
+        set_gamepad_motor(&motors[1], haptics, GCHapticsLocalityRightHandle, high);
+    } else {
+        set_gamepad_motor(&motors[0], haptics, GCHapticsLocalityDefault, MAX(low, high));
+    }
+}
+
 struct rumble_gamepad_args { u64 slot, low, high, native; };
 // The last speeds sent to each slot's controller: titles set rumble every
 // frame, and unchanged speeds need no work on the haptics queue.
@@ -4987,17 +5311,8 @@ static NTSTATUS rumble_gamepad(void *p)
         gamepad_rumble_sent[slot][0] = low;
         gamepad_rumble_sent[slot][1] = high;
         dispatch_async(gamepad_haptics_queue(), ^{
-            GCDeviceHaptics *haptics = controller.haptics;
-            if (!haptics) return;
-            struct gamepad_motor *motors = gamepad_motors[slot];
-            NSSet<GCHapticsLocality> *localities = haptics.supportedLocalities;
-            if ([localities containsObject:GCHapticsLocalityLeftHandle] &&
-                [localities containsObject:GCHapticsLocalityRightHandle]) {
-                set_gamepad_motor(&motors[0], haptics, GCHapticsLocalityLeftHandle, low);
-                set_gamepad_motor(&motors[1], haptics, GCHapticsLocalityRightHandle, high);
-            } else {
-                set_gamepad_motor(&motors[0], haptics, GCHapticsLocalityDefault, MAX(low, high));
-            }
+            if (!pad_usb_rumble(slot, controller, low, high))
+                gamepad_haptics_rumble(slot, controller, low, high);
         });
     }
     return 0;
@@ -5142,6 +5457,7 @@ static NTSTATUS poll_gamepad(void *p)
                 dispatch_async(gamepad_haptics_queue(), ^{
                     stop_gamepad_motor(&gamepad_motors[slot][0]);
                     stop_gamepad_motor(&gamepad_motors[slot][1]);
+                    pad_usb_stop(slot);
                 });
             }
             gamepad_slots[slot] = matched;
@@ -6635,6 +6951,14 @@ static NTSTATUS shutdown_gpu(void *p)
             gamepad_effect(&off);
             off.target = 1;
             gamepad_effect(&off);
+            // A wired pad's motors would otherwise run out their last packet
+            // (up to 1.5 s). The write has no timeout: wait for it briefly.
+            dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+            dispatch_async(gamepad_haptics_queue(), ^{
+                for (u64 slot = 0; slot < GAMEPAD_SLOTS; slot++) pad_usb_stop(slot);
+                dispatch_semaphore_signal(stopped);
+            });
+            dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10));
         }
         u64 drained = 0, bumped = 0, res = 0;
         teardown_gpu_state(for_exit ? "process shutdown" : "requested teardown", for_exit, &drained, &bumped, &res);

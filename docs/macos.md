@@ -157,6 +157,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_MOUSE_PAD=0\|1` | Native AppKit mouse-to-gamepad look (`Click window` to capture & hide cursor, `LMB` = RT, `RMB` = LT, `Scroll` = LB/RB, `Esc` / `F8` releases; default `1`) |
 | `MACBOX_MOUSE_SENS=<float>` | Mouse-to-right-stick sensitivity per delta unit (default `0.025`, range `0.001`–`1.0`) |
 | `MACBOX_ONE_PAD=1` | The title sees one pad that is always there, the keyboard's stand-in, fed by the keyboard, the mouse and every controller (the buttons of all; of each stick axis and trigger, the one pushed furthest), so keyboard and controller work at the same time (`./macbox.sh --one-pad`). Without it the stand-in is there only while no connected controller has reported input, and a title that keeps to the pad it started with can lose it when a controller comes on. The cost: the controllers are no longer pads of their own, so two controllers are one player; the title's rumble goes to every controller. The log says `one pad: the title sees one pad ...` when it is on. Default off |
+| `MACBOX_PAD_USB_RUMBLE=0` | Leave a wired (USB) Xbox controller's rumble to Core Haptics, which does not reach the pad, instead of writing it to the pad's HID device (see Controllers). Default on |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_KEYS_FILE=<path>` | Timed key presses read from a file in the `MACBOX_KEYS` format (commas or new lines). Each change to the file starts its timing again, so a script can drive a running title without focusing its window. |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
@@ -231,6 +232,22 @@ performance preset.
 On the Metal backend, MacBox uses macOS Game Controller for native gamepad
 input and Core Haptics for rumble, including DualShock 4 controllers that
 expose haptic actuators. `MACBOX_PAD_RUMBLE=0` disables controller vibration.
+An Xbox controller on a USB cable is the exception: Game Controller offers it
+haptics, but nothing reaches the pad, so MacBox writes the rumble packet to the
+HID device Apple's driver publishes for it (both handle motors; levels 0-100).
+Each packet runs for 1.5 s and is resent every second while a motor is on, so a
+process that dies leaves the pad silent within 1.5 s. The device is recognised by
+its shape (USB transport, gamepad usage, Apple's pass-through driver, output
+report 1 of 12 bytes), not by vendor or product ids; if a write fails, or a
+future macOS changes that shape, the pad goes back to Core Haptics.
+The log says `rumble goes to the pad's USB HID device` once per slot.
+`MACBOX_PAD_USB_RUMBLE=0` turns this off. Game Controller does not say which
+HID device a controller is, so a slot's controller is matched by name: with
+one wired Xbox controller the match is exact; with several identical ones the
+motors may be swapped between pads. `tools/macos/tests/pad-usb-rumble.sh`
+checks the packet, the shape and the matching; with `--probe` it runs the
+same code on a connected wired pad (a 0.5 s pulse, 4 s of constant rumble,
+stop).
 A title profile (`MACBOX_TITLE_HOOKS`) with a `[pad_effects]` section also passes
 the title's adaptive trigger and light bar effects on to a DualSense;
 `MACBOX_PAD_EFFECTS=0` leaves them out.
