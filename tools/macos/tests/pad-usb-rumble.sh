@@ -143,10 +143,12 @@ int main(void)
         assert(pad_usb_pair(@[none, @"Controller"], 1, @[@"Controller"]) == 0);
         // Devices of other names in between.
         assert(pad_usb_pair(@[@"Controller"], 0, @[@"Other", @"Controller"]) == 1);
-        // Two identical wired pads: in order.
+        // Enumeration order cannot disambiguate two identical pads.
         NSArray *two = @[@"Controller", none, @"Controller"];
-        assert(pad_usb_pair(two, 0, @[@"Controller", @"Controller"]) == 0);
-        assert(pad_usb_pair(two, 2, @[@"Controller", @"Controller"]) == 1);
+        assert(pad_usb_pair(two, 0, @[@"Controller", @"Controller"]) == -1);
+        assert(pad_usb_pair(two, 2, @[@"Controller", @"Controller"]) == -1);
+        assert(pad_usb_pair(@[@"Controller"], 0, @[@"Controller", @"Controller"]) == -1);
+        assert(pad_usb_pair(@[@""], 0, @[@""]) == -1);
         // The same name on another transport: no pairing for either.
         assert(pad_usb_pair(two, 0, @[@"Controller"]) == -1);
         assert(pad_usb_pair(two, 2, @[@"Controller"]) == -1);

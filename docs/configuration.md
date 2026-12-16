@@ -4,7 +4,7 @@ Every launcher flag and `MACBOX_*` environment variable, checked against the cod
 
 - **This file:** how settings are applied, the `macbox.sh` launcher (commands, presets, flags), what `tools/macos/run.sh` sets on its own, and the settings someone running a title may reasonably change.
 - **[configuration-diagnostics.md](configuration-diagnostics.md):** 89 variables for logging, profiling, capture and debugging.
-- **[configuration-experimental.md](configuration-experimental.md):** 254 switches that change how the runtime works (opt-in trials, A/B switches, kill switches for a fix), plus the 63 variables that only scripts and tests use.
+- **[configuration-experimental.md](configuration-experimental.md):** 256 switches that change how the runtime works (opt-in trials, A/B switches, kill switches for a fix), plus the 63 variables that only scripts and tests use.
 
 Each entry gives the accepted values as the code parses them, what happens when the variable is unset, what the scripts set on their own, and the source files that read it. Parsing is not uniform: for some switches only the exact string `1` turns them on, for others any value except `0` does, and a few only check that the variable exists. The **Values** line of each entry says which applies.
 
@@ -1072,7 +1072,7 @@ Core Haptics maps a nonzero motor speed x to floor + (1 − floor) × x. Zero st
 
 ### `MACBOX_PAD_USB_RUMBLE`
 
-Set to `0` or `off` to disable USB HID rumble for wired Xbox controllers. By default supported devices use HID with Core Haptics as fallback. See [controller matching limits](macos.md#controllers).
+Set to `0` or `off` to disable USB HID rumble for wired Xbox controllers. By default supported devices use HID with Core Haptics as fallback. See [controller matching limits](macos.md#controllers--keyboardmouse).
 
 - **Read in** `tools/macos/metal-bridge-submit.sh`
 

@@ -245,9 +245,10 @@ report 1 of 12 bytes), not by vendor or product ids; if a write fails, or a
 future macOS changes that shape, the pad goes back to Core Haptics.
 The log says `rumble goes to the pad's USB HID device` once per slot.
 `MACBOX_PAD_USB_RUMBLE=0` turns this off. Game Controller does not say which
-HID device a controller is, so a slot's controller is matched by name: with
-one wired Xbox controller the match is exact; with several identical ones the
-motors may be swapped between pads. `tools/macos/tests/pad-usb-rumble.sh`
+HID device a controller is, so USB rumble requires a unique name match
+on both sides. If several pads share a name, MacBox keeps Core Haptics
+for those pads to avoid sending vibration to the wrong player.
+`tools/macos/tests/pad-usb-rumble.sh`
 checks the packet, the shape and the matching; with `--probe` it runs the
 same code on a connected wired pad (a 0.5 s pulse, 4 s of constant rumble,
 stop).

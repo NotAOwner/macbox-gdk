@@ -5115,29 +5115,23 @@ static BOOL pad_usb_shape(id transport, id usage_page, id usage, id classes, id 
 // the HID device's product name. `names` holds, in GameController's order,
 // each controller's vendorName if its gamepad is a GCXboxGamepad (NSNull
 // otherwise); `products`, the product names of the devices of the right
-// shape in location id order. The k-th controller of a name takes the k-th
-// device of that name, and only if both have as many: a pad of the same name
-// on another transport has no device, and the slot keeps Core Haptics. Exact
-// with one wired pad; with several identical wired pads the two orders need
-// not agree, and their motors may be swapped between pads.
-// Returns the index into `products`, or -1.
+// shape. Enumeration order can differ between APIs. Require a unique
+// match on each side so one player's commands cannot drive another pad.
 static long pad_usb_pair(NSArray *names, NSUInteger which, NSArray *products)
 {
     if (which >= names.count) return -1;
     id name = names[which];
-    NSUInteger rank = 0, controllers = 0;
+    if (![name isKindOfClass:[NSString class]] || ![name length]) return -1;
     for (NSUInteger i = 0; i < names.count; i++) {
-        if (![names[i] isEqual:name]) continue;
-        if (i < which) rank++;
-        controllers++;
+        if (i != which && [names[i] isEqual:name]) return -1;
     }
     long found = -1;
-    NSUInteger devices = 0;
     for (NSUInteger i = 0; i < products.count; i++) {
         if (![products[i] isEqual:name]) continue;
-        if (devices++ == rank) found = (long)i;
+        if (found >= 0) return -1;
+        found = (long)i;
     }
-    return devices == controllers ? found : -1;
+    return found;
 }
 
 static void gamepad_haptics_rumble(u64 slot, GCController *controller, u64 low, u64 high);
