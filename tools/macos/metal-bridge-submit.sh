@@ -5323,6 +5323,549 @@ static void pad_usb_stop(u64 slot)
     s->looked = NO;
 }
 
+// A DualSense on a USB cable is also a USB audio output device with four
+// channels: the first two are its speaker and headphone jack, the third and
+// fourth drive its left and right haptic actuators. The title's two motors
+// play there as tones (strong motor left, weak motor right), with the floor
+// of `gamepad_rumble_level`, and the speaker channels stay silent. Core
+// Haptics must not touch such a pad: any use of it turns the pad's audio
+// haptics off, and they stay off. So a slot in this mode never creates a Core
+// Haptics engine, and the bridge sends the pad one output report (id 2) with
+// every enable bit of its effects block clear, which turns audio haptics back
+// on and changes nothing else (lights, triggers, volume); SDL's PS5 driver
+// documents the bits (0x01 of the first byte: rumble emulation on, 0x02: audio
+// haptics off). The report is sent again every 2 s in case something else
+// turned audio haptics off. Over Bluetooth the pad has no audio device and
+// keeps Core Haptics. `MACBOX_PAD_AUDIO_HAPTICS=0` turns this path off.
+// tools/macos/tests/pad-audio-haptics.sh tests the pure part below and, with
+// --probe, runs the whole path on a connected pad.
+enum { PAD_AUDIO_REPORT = 48, PAD_AUDIO_CHANNELS = 4 };
+static const double pad_audio_rate = 48000.0;
+// The tone of the strong (low-frequency) and of the weak (high-frequency)
+// motor. Both are felt (measured: 60 Hz from amplitude 0.1, 150 Hz at 0.6).
+static const double pad_audio_low_hz = 55.0;
+static const double pad_audio_high_hz = 120.0;
+// The amplitude of a motor at full speed; samples stay within -1..1.
+static const float pad_audio_gain = 0.8f;
+// A motor's amplitude moves by at most this much per sample (0 to 1 in
+// 10 ms), so a change of speed does not click.
+static const float pad_audio_ramp_step = (float)(1.0 / (0.010 * 48000.0));
+static const double pad_audio_refresh_seconds = 2.0;
+
+// The output report: its id, then the 47-byte effects block, all zero.
+static void pad_audio_report(uint8_t r[PAD_AUDIO_REPORT])
+{
+    memset(r, 0, PAD_AUDIO_REPORT);
+    r[0] = 0x02;
+}
+
+// `MACBOX_PAD_AUDIO_HAPTICS` (`v`, NULL if unset): on unless `0` or `off`.
+static BOOL pad_audio_switch(const char *v)
+{
+    return !(v && (!strcmp(v, "0") || !strcmp(v, "off")));
+}
+
+// Whether an IOHIDDevice's registry properties are those of a DualSense or
+// DualSense Edge gamepad, on any transport.
+static BOOL pad_audio_hid_dualsense(id vendor, id product, id usage_page, id usage)
+{
+    if (![vendor isKindOfClass:[NSNumber class]] || [vendor unsignedLongLongValue] != 0x054c) return NO;
+    if (![product isKindOfClass:[NSNumber class]]) return NO;
+    const unsigned long long p = [product unsignedLongLongValue];
+    if (p != 0x0ce6 && p != 0x0df2) return NO;
+    if (![usage_page isKindOfClass:[NSNumber class]] || [usage_page unsignedLongLongValue] != 1) return NO;
+    return [usage isKindOfClass:[NSNumber class]] && [usage unsignedLongLongValue] == 5;
+}
+
+// GameController has no public link from a controller to its HID device, and
+// a DualSense has the same name on a cable and over Bluetooth. `controllers`
+// is how many connected controllers are DualSense gamepads (the one rumble is
+// for among them); `pads` holds, for each DualSense HID device on any
+// transport, its location id and its transport. Only one DualSense on each
+// side ties the two together, and it must be on USB; entries at one location
+// are one pad. The index of the device to use, or -1.
+static long pad_audio_pair(NSUInteger controllers, NSArray<NSArray *> *pads)
+{
+    if (controllers != 1 || !pads.count) return -1;
+    id location = pads[0][0];
+    if (![location isKindOfClass:[NSNumber class]] || ![location unsignedLongLongValue]) return -1;
+    for (NSArray *pad in pads) {
+        id transport = pad[1];
+        if (![pad[0] isEqual:location]) return -1;
+        if (![transport isKindOfClass:[NSString class]] || ![transport isEqualToString:@"USB"]) return -1;
+    }
+    return 0;
+}
+
+// Whether a Core Audio device UID names an audio side of the Sony pad at USB
+// location `location`. Apple's USB audio driver builds it as
+// "AppleUSBAudioEngine:<vendor>:<product>:<location in hex>:<interface>";
+// the product may hold colons, so it is read from the end.
+static BOOL pad_audio_uid_matches(const char *uid, u64 location)
+{
+    static const char prefix[] = "AppleUSBAudioEngine:Sony Interactive Entertainment:";
+    if (!uid || !location || strncmp(uid, prefix, sizeof prefix - 1)) return NO;
+    const char *rest = uid + sizeof prefix - 1, *last = strrchr(rest, ':');
+    if (!last || !last[1]) return NO;
+    for (const char *c = last + 1; *c; c++) {
+        if (*c < '0' || *c > '9') return NO;
+    }
+    const char *field = last;
+    while (field > rest && field[-1] != ':') field--;
+    if (field - 1 <= rest || last == field || last - field > 16) return NO;
+    u64 v = 0;
+    for (const char *c = field; c < last; c++) {
+        const char h = *c;
+        const int d = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10
+                    : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
+        if (d < 0) return NO;
+        v = v << 4 | (u64)d;
+    }
+    return v == location;
+}
+
+// Of the audio devices (`devices`: for each, its UID or NSNull and its number
+// of output channels), the index of the one with the pad's UID and four
+// output channels (the pad's input device has none), or -1 if there is no
+// such device or more than one.
+static long pad_audio_device_pick(NSArray<NSArray *> *devices, u64 location)
+{
+    long found = -1;
+    for (NSUInteger i = 0; i < devices.count; i++) {
+        id uid = devices[i][0], channels = devices[i][1];
+        if (![uid isKindOfClass:[NSString class]] || !pad_audio_uid_matches([uid UTF8String], location)) continue;
+        if (![channels isKindOfClass:[NSNumber class]] || [channels unsignedLongLongValue] != PAD_AUDIO_CHANNELS) continue;
+        if (found >= 0) return -1;
+        found = (long)i;
+    }
+    return found;
+}
+
+// The amplitude a motor speed (0 to 65535) plays at: the Core Haptics level
+// with its floor (`base`), times the gain. 0 stays silent.
+static float pad_audio_amplitude(u64 speed, float base)
+{
+    return gamepad_rumble_level(speed, base) * pad_audio_gain;
+}
+
+// One sample's step of an amplitude toward `target`, never past it.
+static float pad_audio_ramp(float level, float target)
+{
+    if (level < target) return target - level > pad_audio_ramp_step ? level + pad_audio_ramp_step : target;
+    if (level > target) return level - target > pad_audio_ramp_step ? level - pad_audio_ramp_step : target;
+    return target;
+}
+
+// What a slot plays. The haptics queue sets the targets (strong, weak); the
+// rest belongs to the audio thread.
+struct pad_audio_voice {
+    _Atomic float target[2];
+    float level[2];
+    double phase[2];  // in cycles, 0 to 1
+};
+_Static_assert(__atomic_always_lock_free(sizeof(float), 0), "the audio thread reads the targets without a lock");
+
+// `frames` samples of the left (strong motor) and right (weak motor) haptic
+// channels. Runs on the audio thread: no locks, no allocation, no Objective-C.
+static void pad_audio_render(struct pad_audio_voice *v, float *left, float *right, uint32_t frames)
+{
+    const double hz[2] = {pad_audio_low_hz, pad_audio_high_hz};
+    float *out[2] = {left, right};
+    for (int m = 0; m < 2; m++) {
+        const float target = atomic_load_explicit(&v->target[m], memory_order_relaxed);
+        const double step = hz[m] / pad_audio_rate;
+        float level = v->level[m];
+        double phase = v->phase[m];
+        for (uint32_t i = 0; i < frames; i++) {
+            level = pad_audio_ramp(level, target);
+            out[m][i] = level * sinf((float)(2.0 * M_PI * phase));
+            phase += step;
+            if (phase >= 1.0) phase -= 1.0;
+        }
+        v->level[m] = level;
+        v->phase[m] = phase;
+    }
+}
+
+// Per slot, only on the haptics queue, like `pad_usb`.
+struct pad_audio {
+    GCController *__weak controller;      // the controller the slot was set up for
+    BOOL looked;
+    IOHIDDeviceRef device;                // open; NULL: the slot uses Core Haptics
+    AudioObjectID output;                 // the pad's audio output device
+    AudioComponentInstance unit;          // playing the slot's voice on it
+    AudioObjectPropertyListenerBlock gone; // watches `output` going away
+    u64 low, high;                        // the speeds playing
+    dispatch_source_t timer;              // resends the report
+};
+static struct pad_audio pad_audio_slots[GAMEPAD_SLOTS];
+static struct pad_audio_voice pad_audio_voices[GAMEPAD_SLOTS];
+static const AudioObjectPropertyAddress pad_audio_alive_address = {
+    kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain,
+};
+
+static BOOL pad_audio_on(void)
+{
+    static dispatch_once_t once;
+    static BOOL on;
+    dispatch_once(&once, ^{ on = pad_audio_switch(getenv("MACBOX_PAD_AUDIO_HAPTICS")); });
+    return on;
+}
+
+// Why a slot with a wired DualSense uses Core Haptics, once per slot.
+static void pad_audio_say(u64 slot, const char *why)
+{
+    static uint32_t said;
+    if (said & (1u << slot)) return;
+    said |= 1u << slot;
+    fprintf(stderr, "macbox_metal: gamepad slot %llu: %s, using Core Haptics for this pad "
+            "(MACBOX_PAD_AUDIO_HAPTICS)\n", (unsigned long long)slot, why);
+}
+
+static IOReturn pad_audio_write(struct pad_audio *s)
+{
+    uint8_t report[PAD_AUDIO_REPORT];
+    pad_audio_report(report);
+    return IOHIDDeviceSetReport(s->device, kIOHIDReportTypeOutput, report[0], report, sizeof report);
+}
+
+static BOOL pad_audio_alive(AudioObjectID output)
+{
+    UInt32 alive = 0, size = sizeof alive;
+    return AudioObjectGetPropertyData(output, &pad_audio_alive_address, 0, NULL, &size, &alive) == noErr && alive;
+}
+
+// The output unit's render callback, on the audio thread: every channel
+// silent but the haptic pair, which plays `ref`, the slot's voice.
+static OSStatus pad_audio_callback(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time,
+                                   UInt32 bus, UInt32 frames, AudioBufferList *data)
+{
+    (void)flags; (void)time; (void)bus;
+    for (UInt32 i = 0; i < data->mNumberBuffers; i++) {
+        if (data->mBuffers[i].mData) memset(data->mBuffers[i].mData, 0, data->mBuffers[i].mDataByteSize);
+    }
+    if (data->mNumberBuffers < PAD_AUDIO_CHANNELS) return noErr;
+    const AudioBuffer *left = &data->mBuffers[2], *right = &data->mBuffers[3];
+    if (!left->mData || !right->mData) return noErr;
+    const UInt32 room = MIN(left->mDataByteSize, right->mDataByteSize) / (UInt32)sizeof(float);
+    pad_audio_render(ref, left->mData, right->mData, MIN(frames, room));
+    return noErr;
+}
+
+// The opened HID device of `controller` if it is the one DualSense and on a
+// cable, with its location id; NULL otherwise, with `*why` set if a DualSense
+// is on a cable (NULL if none is: nothing to say).
+static IOHIDDeviceRef pad_audio_find(GCController *controller, u64 *location, const char **why)
+{
+    *why = NULL;
+    if (![controller.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) return NULL;
+    NSUInteger controllers = 0;
+    BOOL listed = NO;
+    for (GCController *c in [GCController controllers]) {
+        if (![c.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]]) continue;
+        controllers++;
+        if (c == controller) listed = YES;
+    }
+    if (!listed) return NULL;
+
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(kIOHIDDeviceKey), &it) != KERN_SUCCESS)
+        return NULL;
+    NSMutableArray<NSArray *> *found = [NSMutableArray array]; // location, transport, entry id
+    BOOL wired = NO;
+    for (io_service_t service; (service = IOIteratorNext(it));) {
+        id (^property)(const char *) = ^id(const char *key) {
+            CFStringRef k = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+            id v = CFBridgingRelease(IORegistryEntryCreateCFProperty(service, k, kCFAllocatorDefault, 0));
+            CFRelease(k);
+            return v;
+        };
+        uint64_t entry_id = 0;
+        if (pad_audio_hid_dualsense(property(kIOHIDVendorIDKey), property(kIOHIDProductIDKey),
+                                    property(kIOHIDPrimaryUsagePageKey), property(kIOHIDPrimaryUsageKey))
+            && IORegistryEntryGetRegistryEntryID(service, &entry_id) == KERN_SUCCESS) {
+            id at = property(kIOHIDLocationIDKey), transport = property(kIOHIDTransportKey);
+            if ([transport isEqual:@"USB"]) wired = YES;
+            [found addObject:@[at ?: [NSNull null], transport ?: [NSNull null], @(entry_id)]];
+        }
+        IOObjectRelease(service);
+    }
+    IOObjectRelease(it);
+    [found sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) { return [a[2] compare:b[2]]; }];
+    if (!wired) return NULL;
+    const long index = pad_audio_pair(controllers, found);
+    if (index < 0) {
+        *why = "a DualSense is on a cable, but which controller it is cannot be told for sure";
+        return NULL;
+    }
+    NSArray *chosen = found[(NSUInteger)index];
+    *why = "the wired DualSense's HID device could not be opened";
+
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
+        IORegistryEntryIDMatching([chosen[2] unsignedLongLongValue]));
+    if (!service) return NULL;
+    IOHIDDeviceRef device = IOHIDDeviceCreate(kCFAllocatorDefault, service);
+    IOObjectRelease(service);
+    if (!device) return NULL;
+    // Not seized: GameController keeps reading the pad.
+    if (IOHIDDeviceOpen(device, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
+        CFRelease(device);
+        return NULL;
+    }
+    *location = [chosen[0] unsignedLongLongValue];
+    *why = NULL;
+    return device;
+}
+
+// The pad's audio output device, or kAudioObjectUnknown.
+static AudioObjectID pad_audio_output(u64 location)
+{
+    const AudioObjectPropertyAddress all = {
+        kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain,
+    };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &all, 0, NULL, &size) != noErr || !size)
+        return kAudioObjectUnknown;
+    NSMutableData *ids = [NSMutableData dataWithLength:size];
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &all, 0, NULL, &size, ids.mutableBytes) != noErr)
+        return kAudioObjectUnknown;
+    const AudioObjectID *list = ids.bytes;
+    const UInt32 count = size / sizeof *list;
+    NSMutableArray<NSArray *> *devices = [NSMutableArray array]; // UID, output channels
+    for (UInt32 i = 0; i < count; i++) {
+        const AudioObjectPropertyAddress uid_address = {
+            kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain,
+        };
+        CFStringRef uid = NULL;
+        UInt32 uid_size = sizeof uid;
+        id name = AudioObjectGetPropertyData(list[i], &uid_address, 0, NULL, &uid_size, &uid) == noErr && uid
+            ? CFBridgingRelease(uid) : nil;
+        const AudioObjectPropertyAddress streams = {
+            kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain,
+        };
+        UInt32 channels = 0, streams_size = 0;
+        if (AudioObjectGetPropertyDataSize(list[i], &streams, 0, NULL, &streams_size) == noErr
+            && streams_size >= sizeof(AudioBufferList)) {
+            NSMutableData *buffers = [NSMutableData dataWithLength:streams_size];
+            AudioBufferList *b = buffers.mutableBytes;
+            if (AudioObjectGetPropertyData(list[i], &streams, 0, NULL, &streams_size, b) == noErr) {
+                for (UInt32 k = 0; k < b->mNumberBuffers; k++) channels += b->mBuffers[k].mNumberChannels;
+            }
+        }
+        [devices addObject:@[name ?: [NSNull null], @(channels)]];
+    }
+    const long index = pad_audio_device_pick(devices, location);
+    return index < 0 ? kAudioObjectUnknown : list[index];
+}
+
+// An output unit on `output` playing `slot`'s voice, started; NULL after
+// saying which step failed.
+static AudioComponentInstance pad_audio_unit(u64 slot, AudioObjectID output)
+{
+    const AudioComponentDescription what = {
+        .componentType = kAudioUnitType_Output,
+        .componentSubType = kAudioUnitSubType_HALOutput,
+        .componentManufacturer = kAudioUnitManufacturer_Apple,
+    };
+    const AudioStreamBasicDescription format = {
+        .mSampleRate = pad_audio_rate,
+        .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved,
+        .mBytesPerPacket = sizeof(float),
+        .mFramesPerPacket = 1,
+        .mBytesPerFrame = sizeof(float),
+        .mChannelsPerFrame = PAD_AUDIO_CHANNELS,
+        .mBitsPerChannel = 32,
+    };
+    const AURenderCallbackStruct render = {pad_audio_callback, &pad_audio_voices[slot]};
+    AudioComponent component = AudioComponentFindNext(NULL, &what);
+    AudioComponentInstance unit = NULL;
+    const char *step = "create";
+    OSStatus r = component ? AudioComponentInstanceNew(component, &unit) : kAudioUnitErr_InvalidParameter;
+    if (r == noErr) {
+        step = "select the device";
+        r = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                 &output, sizeof output);
+    }
+    if (r == noErr) {
+        step = "set the format";
+        r = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+                                 &format, sizeof format);
+    }
+    if (r == noErr) {
+        step = "set the callback";
+        r = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+                                 &render, sizeof render);
+    }
+    if (r == noErr) {
+        step = "initialize";
+        r = AudioUnitInitialize(unit);
+    }
+    if (r == noErr) {
+        step = "start";
+        r = AudioOutputUnitStart(unit);
+    }
+    if (r == noErr) return unit;
+    char why[128];
+    snprintf(why, sizeof why, "the audio output unit for the pad's haptic channels failed to %s (%d)", step, (int)r);
+    pad_audio_say(slot, why);
+    if (unit) AudioComponentInstanceDispose(unit);
+    return NULL;
+}
+
+// Lets go of the slot's unit and device; the voice falls silent.
+static void pad_audio_release(u64 slot, struct pad_audio *s)
+{
+    if (s->timer) dispatch_source_cancel(s->timer);
+    s->timer = nil;
+    if (s->gone) {
+        AudioObjectRemovePropertyListenerBlock(s->output, &pad_audio_alive_address, NULL, s->gone);
+        s->gone = nil;
+    }
+    if (s->unit) {
+        AudioOutputUnitStop(s->unit);
+        AudioUnitUninitialize(s->unit);
+        AudioComponentInstanceDispose(s->unit);
+        s->unit = NULL;
+    }
+    s->output = kAudioObjectUnknown;
+    if (s->device) {
+        IOHIDDeviceClose(s->device, kIOHIDOptionsTypeNone);
+        CFRelease(s->device);
+        s->device = NULL;
+    }
+    s->low = s->high = 0;
+    struct pad_audio_voice *v = &pad_audio_voices[slot];
+    for (int m = 0; m < 2; m++) {
+        atomic_store_explicit(&v->target[m], 0.0f, memory_order_relaxed);
+        v->level[m] = 0.0f;
+        v->phase[m] = 0.0;
+    }
+}
+
+// The pad's audio device went away or a report write failed: the slot goes
+// to Core Haptics, at the speeds playing, until it gets another controller.
+static void pad_audio_fail(u64 slot, struct pad_audio *s, const char *why)
+{
+    fprintf(stderr, "macbox_metal: gamepad slot %llu: %s, using Core Haptics for this pad\n",
+            (unsigned long long)slot, why);
+    GCController *controller = s->controller;
+    const u64 low = s->low, high = s->high;
+    pad_audio_release(slot, s);
+    if (controller && (low || high)) gamepad_haptics_rumble(slot, controller, low, high);
+}
+
+// Checks every 2 s that the pad's audio device is still there and sends the
+// report again.
+static void pad_audio_keep(u64 slot, struct pad_audio *s)
+{
+    s->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gamepad_haptics_queue());
+    dispatch_source_set_event_handler(s->timer, ^{
+        struct pad_audio *t = &pad_audio_slots[slot];
+        if (!t->unit) return;
+        if (!pad_audio_alive(t->output)) {
+            pad_audio_fail(slot, t, "the DualSense's audio device went away");
+            return;
+        }
+        const IOReturn r = pad_audio_write(t);
+        if (r == kIOReturnSuccess) return;
+        char why[96];
+        snprintf(why, sizeof why, "turning the DualSense's audio haptics on failed (0x%x)", (unsigned)r);
+        pad_audio_fail(slot, t, why);
+    });
+    const int64_t every = (int64_t)(pad_audio_refresh_seconds * NSEC_PER_SEC);
+    dispatch_source_set_timer(s->timer, dispatch_time(DISPATCH_TIME_NOW, every), (uint64_t)every, NSEC_PER_SEC / 10);
+    dispatch_resume(s->timer);
+}
+
+// Sets the slot up for `controller`: its HID device, the report, the unit.
+// On any failure the slot keeps no device and uses Core Haptics.
+static void pad_audio_start(u64 slot, struct pad_audio *s, GCController *controller)
+{
+    const char *why = NULL;
+    u64 location = 0;
+    s->device = pad_audio_find(controller, &location, &why);
+    if (!s->device) {
+        if (why) pad_audio_say(slot, why);
+        return;
+    }
+    s->output = pad_audio_output(location);
+    if (s->output == kAudioObjectUnknown) {
+        pad_audio_say(slot, "no single 4-channel audio output device found for the wired DualSense");
+        pad_audio_release(slot, s);
+        return;
+    }
+    const IOReturn r = pad_audio_write(s);
+    if (r != kIOReturnSuccess) {
+        char text[96];
+        snprintf(text, sizeof text, "turning the DualSense's audio haptics on failed (0x%x)", (unsigned)r);
+        pad_audio_say(slot, text);
+        pad_audio_release(slot, s);
+        return;
+    }
+    s->unit = pad_audio_unit(slot, s->output);
+    if (!s->unit) {
+        pad_audio_release(slot, s);
+        return;
+    }
+    // Called on a Core Audio thread, so that removing it on the haptics
+    // queue never waits for that queue. Without it the timer still notices,
+    // within 2 s.
+    const AudioObjectID output = s->output;
+    s->gone = ^(UInt32 count, const AudioObjectPropertyAddress *addresses) {
+        (void)count; (void)addresses;
+        dispatch_async(gamepad_haptics_queue(), ^{
+            struct pad_audio *t = &pad_audio_slots[slot];
+            if (t->unit && t->output == output && !pad_audio_alive(output))
+                pad_audio_fail(slot, t, "the DualSense's audio device went away");
+        });
+    };
+    if (AudioObjectAddPropertyListenerBlock(output, &pad_audio_alive_address, NULL, s->gone) != noErr)
+        s->gone = nil;
+    pad_audio_keep(slot, s);
+    static uint32_t said;
+    if (!(said & (1u << slot))) {
+        said |= 1u << slot;
+        fprintf(stderr, "macbox_metal: gamepad slot %llu: rumble plays as sound on the DualSense's haptic "
+                "channels (MACBOX_PAD_AUDIO_HAPTICS)\n", (unsigned long long)slot);
+    }
+}
+
+// Plays `slot`'s rumble on its wired DualSense's haptic channels. NO if the
+// slot has no such pad (or its setup failed): the caller uses Core Haptics.
+static BOOL pad_audio_rumble(u64 slot, GCController *controller, u64 low, u64 high)
+{
+    if (!pad_audio_on() || slot >= GAMEPAD_SLOTS) return NO;
+    struct pad_audio *s = &pad_audio_slots[slot];
+    if (!s->looked || s->controller != controller) {
+        pad_audio_release(slot, s);
+        s->controller = controller;
+        s->looked = YES;
+        pad_audio_start(slot, s, controller);
+    }
+    if (!s->unit) return NO;
+    static dispatch_once_t once;
+    static float base;
+    dispatch_once(&once, ^{ base = gamepad_rumble_floor_parse(getenv("MACBOX_PAD_RUMBLE_FLOOR"), YES); });
+    struct pad_audio_voice *v = &pad_audio_voices[slot];
+    atomic_store_explicit(&v->target[0], pad_audio_amplitude(low, base), memory_order_relaxed);
+    atomic_store_explicit(&v->target[1], pad_audio_amplitude(high, base), memory_order_relaxed);
+    s->low = low;
+    s->high = high;
+    return YES;
+}
+
+// The slot's controller changed, went away, or the process ends: stop playing
+// and set the slot up again for the next controller.
+static void pad_audio_stop(u64 slot)
+{
+    if (slot >= GAMEPAD_SLOTS) return;
+    struct pad_audio *s = &pad_audio_slots[slot];
+    pad_audio_release(slot, s);
+    s->controller = nil;
+    s->looked = NO;
+}
+
 static void gamepad_haptics_rumble(u64 slot, GCController *controller, u64 low, u64 high)
 {
     GCDeviceHaptics *haptics = controller.haptics;
@@ -5388,7 +5931,7 @@ static NTSTATUS rumble_gamepad(void *p)
         gamepad_rumble_sent[slot][0] = low;
         gamepad_rumble_sent[slot][1] = high;
         dispatch_async(gamepad_haptics_queue(), ^{
-            if (!pad_usb_rumble(slot, controller, low, high))
+            if (!pad_usb_rumble(slot, controller, low, high) && !pad_audio_rumble(slot, controller, low, high))
                 gamepad_haptics_rumble(slot, controller, low, high);
         });
     }
@@ -5535,6 +6078,7 @@ static NTSTATUS poll_gamepad(void *p)
                     stop_gamepad_motor(&gamepad_motors[slot][0]);
                     stop_gamepad_motor(&gamepad_motors[slot][1]);
                     pad_usb_stop(slot);
+                    pad_audio_stop(slot);
                 });
             }
             gamepad_slots[slot] = matched;
@@ -7033,6 +7577,7 @@ static NTSTATUS shutdown_gpu(void *p)
             dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
             dispatch_async(gamepad_haptics_queue(), ^{
                 for (u64 slot = 0; slot < GAMEPAD_SLOTS; slot++) pad_usb_stop(slot);
+                for (u64 slot = 0; slot < GAMEPAD_SLOTS; slot++) pad_audio_stop(slot);
                 dispatch_semaphore_signal(stopped);
             });
             dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10));
