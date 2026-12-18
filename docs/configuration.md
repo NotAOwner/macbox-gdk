@@ -1076,6 +1076,15 @@ Set to `0` or `off` to disable USB HID rumble for wired Xbox controllers. By def
 
 - **Read in** `tools/macos/metal-bridge-submit.sh`
 
+### `MACBOX_PAD_AUDIO_HAPTICS`
+
+With `0` or `off`, a DualSense on a USB cable takes the title's rumble through Core Haptics, as every other controller does. By default the two motors play as tones on the pad's haptic audio channels instead (the third and fourth output channel of the pad's USB audio device; the speaker and headphone channels stay silent).
+
+- **Values:** `0` or `off` (exactly) turn it off; anything else (or unset) leaves it on
+- **When unset:** On for a wired DualSense or DualSense Edge that can be told apart from every other connected DualSense; any other controller is not affected.
+- **Notes:** Wired only: over Bluetooth the pad has no audio device. Core Haptics turns the pad's audio haptics off, so a pad in this mode never gets a Core Haptics engine, and the bridge sends it an output report with every enable bit clear, which turns audio haptics back on (again every 2 s). The strong motor plays at 55 Hz on the left, the weak one at 120 Hz on the right, with the floor of MACBOX_PAD_RUMBLE_FLOOR (default 0.10). If two DualSense pads are connected, no audio device with four output channels is found for the pad, or setting up the audio output or the report fails, the slot uses Core Haptics and the log says why. Read once per process. Checked by tools/macos/tests/pad-audio-haptics.sh.
+- **Read in:** `tools/macos/metal-bridge-submit.sh`
+
 ### `MACBOX_PAD_RUMBLE`
 
 With `0` or `off`, the rumble (vibration) the title asks for is dropped and never sent to any controller.
