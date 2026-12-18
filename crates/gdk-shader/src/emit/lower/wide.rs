@@ -3,7 +3,7 @@
 //! and upstream/upstream port c36971b2. In a file of its own so that
 //! `lower.rs` stays under the asset policy's file size limit.
 
-use super::Lower;
+use super::{Lower, Term, pred};
 use crate::emit::bitcode::{Bin, V};
 
 impl Lower<'_> {
@@ -67,7 +67,26 @@ impl Lower<'_> {
     /// `s_load_dwordx2..x16`) can be fetched four dwords per `rawBufferLoad`
     /// even when `addr` is dynamic (just as `bvh::raw_dwords` does).
     pub(super) fn wide_memory_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
-        let c = self.cur;
+        // A wide load spanning the end of a copy can wrap its trailing
+        // components to the start on D3DMetal. Keep the wide fast path
+        // inside a page. At a boundary, issue the same per-dword reads as
+        // narrow mode so each gets its own bounds check and page-tail lookup.
+        let mask = self.s.m.i32(0xffff);
+        let last = self.s.m.i32(0x1_0000 - 4 * count);
+        let offset = self.s.m.bin(self.cur, Bin::And, addr, mask);
+        let crosses = self.s.m.cmp(self.cur, pred::IUGT, offset, last);
+        let [edge, c, join] = [(); 3].map(|()| self.s.m.new_block());
+        self.s.m.terminate(self.cur, Term::CondBr(crosses, edge, c));
+        self.cur = edge;
+        let scalar: Vec<_> = (0..count)
+            .map(|k| {
+                let delta = self.s.m.i32(4 * k);
+                let at = self.s.m.bin(edge, Bin::Add, addr, delta);
+                self.raw_dword(h, at)
+            })
+            .collect();
+        self.s.m.terminate(edge, Term::Br(join));
+        self.cur = c;
         let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let mut out = Vec::with_capacity(count as usize);
         for first in (0..count).step_by(4) {
@@ -86,6 +105,15 @@ impl Lower<'_> {
                 out.push(self.as_int(x));
             }
         }
-        out
+        self.s.m.terminate(c, Term::Br(join));
+        self.cur = join;
+        out.into_iter()
+            .zip(scalar)
+            .map(|(wide, narrow)| {
+                let phi = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(phi, vec![(wide, c), (narrow, edge)]);
+                phi
+            })
+            .collect()
     }
 }

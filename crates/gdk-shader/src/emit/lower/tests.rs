@@ -2488,9 +2488,9 @@ fn wide_loads_batches_dynamic_title_memory_dwordx4_reads() {
     assert_eq!(mask15(&wide), 2, "wide: {:?}", wide.raw_load_args);
     assert_eq!(mask15(&narrow), 0, "narrow: {:?}", narrow.raw_load_args);
     assert_eq!(
-        wide.raw_load_args.len() + 6,
-        narrow.raw_load_args.len(),
-        "two dwordx4 loads: 2 wide calls vs 8 scalar calls"
+        wide.raw_load_args.len(),
+        narrow.raw_load_args.len() + 2,
+        "two same-page wide calls plus the eight scalar boundary reads"
     );
 }
 

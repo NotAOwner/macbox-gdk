@@ -604,6 +604,10 @@ fn writes_through_views_mark_their_pages() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let value = 0x1234_5678;
+    // The atomic checks the view format even for raw UAVs. Its stride SRV
+    // precedes the mark table and bitmap in the host root signature.
+    assert_eq!(shader.root_srvs, [VIEW_STRIDES]);
+    let views = [View::RawUav(8), View::RawUav(8), View::RawUav(8)];
     let marks = vec![100, 0xFFF0, super::VIEW_MARK_NONE, 0, 200, 0];
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
@@ -635,12 +639,19 @@ fn writes_through_views_mark_their_pages() {
                                 1,
                                 Root::View {
                                     srv: true,
+                                    data: super::host::view_strides(&views),
+                                },
+                            ),
+                            (
+                                2,
+                                Root::View {
+                                    srv: true,
                                     data: marks,
                                 },
                             ),
-                            (2, Root::Uav(8)),
+                            (3, Root::Uav(8)),
                         ],
-                        views: &[View::RawUav(8), View::RawUav(8), View::RawUav(8)],
+                        views: &views,
                         samplers: &[],
                         groups: [1, 1, 1],
                     },
