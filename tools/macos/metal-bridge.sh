@@ -2128,6 +2128,80 @@ static void fg_query_refresh(void)
     atomic_store_explicit(&fg_refresh_ns, ns, memory_order_relaxed);
 }
 
+// AppKit may place a shape layer above the Metal client's backing
+// layer during fullscreen transitions, obscuring presented frames.
+// Keep the client above that layer without modifying AppKit's layers,
+// and restore its original ordering when fullscreen ends.
+// Called on the main thread.
+static void keep_fullscreen_client_above_shape(
+    CALayer *client, BOOL fullscreen)
+{
+    static __weak CALayer *raised_layer;
+    static CGFloat original_z;
+    static CGFloat applied_z;
+
+    // Restore only the ordering that we own.
+    if (raised_layer &&
+        (!fullscreen || raised_layer != client ||
+         !client.superlayer)) {
+        if (raised_layer.zPosition == applied_z) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            raised_layer.zPosition = original_z;
+            [CATransaction commit];
+        }
+        raised_layer = nil;
+    }
+
+    if (!fullscreen || !client || !client.superlayer) return;
+
+    // Respect ordering changes made outside this helper.
+    if (raised_layer == client &&
+        client.zPosition != applied_z)
+        raised_layer = nil;
+
+    CGFloat base_z = raised_layer == client
+        ? original_z : client.zPosition;
+    CGFloat desired_z = base_z;
+    BOOL after_client = NO;
+
+    for (CALayer *sibling in client.superlayer.sublayers) {
+        if (sibling == client) {
+            after_client = YES;
+            continue;
+        }
+
+        if (sibling.hidden || sibling.opacity <= 0.0 ||
+            ![sibling isKindOfClass:[CAShapeLayer class]] ||
+            !CGRectIntersectsRect(client.frame, sibling.frame))
+            continue;
+
+        CGFloat z = sibling.zPosition;
+
+        if (z > base_z || (after_client && z == base_z))
+            desired_z = MAX(desired_z, z + 1.0);
+    }
+
+    if (!raised_layer && desired_z > base_z) {
+        original_z = base_z;
+        raised_layer = client;
+    }
+
+    if (raised_layer == client) {
+        if (client.zPosition != desired_z) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            client.zPosition = desired_z;
+            [CATransaction commit];
+        }
+
+        applied_z = desired_z;
+
+        if (desired_z == original_z)
+            raised_layer = nil;
+    }
+}
+
 // The layer's size in pixels from its bounds and its window's scale, on the
 // main thread; set as its drawable size when it differs (the window was
 // resized or moved to a screen of another scale).
@@ -2155,6 +2229,11 @@ static CGSize fit_layer(void)
         }
         size = layer.drawableSize;
         fg_query_refresh();
+        NSView *view = (__bridge NSView *)metal_view;
+        NSWindow *window = view.window;
+        keep_fullscreen_client_above_shape(
+            view.superview.layer,
+            window && (window.styleMask & NSWindowStyleMaskFullScreen));
     });
     return size;
 }
@@ -5595,7 +5674,7 @@ static int fast_ir_mode(void)
     static int mode = -1;
     if (mode < 0) {
         const char *v = getenv("MACBOX_METAL_FAST_IR");
-        if (v && (!strcmp(v, "nan") || !strcmp(v, "safe"))) {
+        if (v && (!strcmp(v, "nan") || !strcmp(v, "safe") || !strcmp(v, "nobounds_compute"))) {
             mode = 3;
         } else if (v && !strcmp(v, "nobounds_force")) {
             mode = 4;
@@ -5609,6 +5688,21 @@ static int fast_ir_mode(void)
         }
     }
     return mode;
+}
+
+// `nobounds_compute`: the level `nan`, and compute programs lose their per-load
+// bounds checks as with `nobounds`. Vertex, mesh and fragment programs keep them:
+// without them a title's geometry can read past a buffer's end.
+// Read once: the compiler workers call it concurrently.
+static int fast_ir_compute_nobounds(void)
+{
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("MACBOX_METAL_FAST_IR");
+        on = v && !strcmp(v, "nobounds_compute");
+    });
+    return on;
 }
 
 static uint64_t ir_compat_flags(void)
@@ -5701,6 +5795,27 @@ enum {
     FRAGMENT_PLAIN = 5,
 };
 
+// The converter's compatibility flags for a program taken as `mode`: `base` is
+// ir_compat_flags(), `checked` is ir_checked() (1: its bounds checks stay), and
+// `compute_nobounds` is fast_ir_compute_nobounds(). configure() converts with
+// these flags and ir_cache_key() hashes them, so a key always names IR made
+// with the flags it was computed from (tools/macos/tests/metal-ir-stage-flags.sh).
+static uint64_t ir_stage_flags(uint64_t base, uint64_t checked, int mode, int compute_nobounds)
+{
+    uint64_t flags = base | checked;
+    if (mode == COMPUTE_PLAIN) {
+        flags &= ~(uint64_t)(2 | 8 | 16);
+        if (compute_nobounds && !checked) flags &= ~(uint64_t)1;
+    } else if (mode == FRAGMENT_PLAIN) {
+        // Fragment shaders do not emit clip-space positions (bits 2, 16).
+        flags &= ~(uint64_t)(2 | 16);
+    } else if (mode == VERTEX_PLAIN) {
+        // Plain vertex shaders have no screen-space derivatives for LOD bias (bit 8).
+        flags &= ~(uint64_t)8;
+    }
+    return flags;
+}
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, per-shader FP64 emulation, and family workarounds
 // for the highest GPU family supported by the device (up to Apple 10).
@@ -5712,16 +5827,7 @@ static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64, int m
     int is_compute = (mode == COMPUTE_PLAIN);
     int is_vertex = (mode == VERTEX_PLAIN);
     int is_fragment = (mode == FRAGMENT_PLAIN);
-    uint64_t flags = ir_compat_flags() | extra;
-    if (is_compute) {
-        flags &= ~(uint64_t)(2 | 8 | 16);
-    } else if (is_fragment) {
-        // Fragment shaders do not emit clip-space positions (bits 2, 16).
-        flags &= ~(uint64_t)(2 | 16);
-    } else if (is_vertex) {
-        // Plain vertex shaders have no screen-space derivatives for LOD bias (bit 8).
-        flags &= ~(uint64_t)8;
-    }
+    uint64_t flags = ir_stage_flags(ir_compat_flags(), extra, mode, fast_ir_compute_nobounds());
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
@@ -5770,13 +5876,11 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
-    uint64_t flags = ir_compat_flags() | ir_checked(dxil, len);
+    uint64_t flags = ir_stage_flags(ir_compat_flags(), ir_checked(dxil, len), mode, fast_ir_compute_nobounds());
     if (mode == COMPUTE_PLAIN) {
-        flags &= ~(uint64_t)(2 | 8 | 16);
         uint32_t f2u = 1;
         CC_SHA256_Update(&ctx, &f2u, sizeof(f2u));
-    } else if (mode == FRAGMENT_PLAIN) flags &= ~(uint64_t)(2 | 16);
-    else if (mode == VERTEX_PLAIN) flags &= ~(uint64_t)8;
+    }
     CC_SHA256_Update(&ctx, &flags, sizeof(flags));
     int fast = fast_ir_mode();
     if (fast) {

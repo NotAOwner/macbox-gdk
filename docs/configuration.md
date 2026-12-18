@@ -762,9 +762,9 @@ Caps how many shader and pipeline compile requests the bridge sends to the syste
 
 ### `MACBOX_METAL_FAST_IR`
 
-Chooses how much safety instrumentation the Metal shader converter adds to converted shaders. Mode 3 (`nan`) keeps per-load bounds checks but drops loop yielding; mode 4 (`nobounds`) and modes 1 and above drop the bounds checks for speed; mode 2 additionally drops the position and NaN-to-zero fix-ups; mode 0 keeps everything.
+Chooses how much safety instrumentation the Metal shader converter adds to converted shaders. Mode 3 (`nan`) keeps per-load bounds checks but drops loop yielding; mode 4 (`nobounds`) and modes 1 and 2 drop the bounds checks for speed; mode 2 additionally drops the position and NaN-to-zero fix-ups; mode 0 keeps everything.
 
-- **Values:** In the Metal bridge: `nan` or `safe` (mode 3), `nobounds` (mode 4 on GPUs of family Apple10 or newer or of unknown family, mode 3 on older ones), `nobounds_force` (mode 4 on any GPU), otherwise an integer read with atoi (`0`, `1`, `2`, `3`, `4`; a non-numeric word reads as 0). In the direct Metal-shader emitter (case-insensitive, trimmed): `nobounds`, `1`, `2`, `4`, `fast`, `max` or `aggressive` mean no bounds checks
+- **Values:** In the Metal bridge: `nan` or `safe` (mode 3), `nobounds_compute` (mode 3 with per-load checks removed only for compute shaders unless explicitly protected by `MACBOX_METAL_BOUNDS_SHADERS`), `nobounds` (mode 4 on GPUs of family Apple10 or newer or of unknown family, mode 3 on older ones), `nobounds_force` (mode 4 on any GPU), otherwise an integer read with atoi (`0`, `1`, `2`, `3`, `4`; a non-numeric word reads as 0). In the direct Metal-shader emitter (case-insensitive, trimmed): `nobounds`, `1`, `2`, `4`, `fast`, `max` or `aggressive` mean no bounds checks
 - **When unset:** Unset or empty: mode 3 in the bridge (bounds checks kept). `tools/macos/run.sh` sets `nobounds` unless already set
 - **`run.sh` sets it when unset:** `nobounds`
 - **Launcher flag:** `--fast-ir <value>`

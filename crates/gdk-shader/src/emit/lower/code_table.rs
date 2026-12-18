@@ -15,8 +15,9 @@
 //! value only steers control flow.
 //!
 //! With the setting, such a load reads the table's dwords, and 0 for a
-//! dword whose end passes the byte count (RDNA2 ISA table 35, mode 3;
-//! SOFFSET moves the address, not the bound).
+//! dword whose end passes the byte count (mode 3: `offset + soffset + 4 >
+//! NUM_RECORDS` is out of range, as measured on RDNA1 and RDNA2 hardware;
+//! the RDNA2 ISA's table 35 leaves SOFFSET out of the bound).
 //!
 //! Without it, the translation is what it was. Either way each such load
 //! is counted ([`take_code_table_loads`]), so that `translate --list` and
@@ -50,7 +51,7 @@ impl Lower<'_> {
     /// table's dwords, and 0 for a dword past `records`, as the console's
     /// range check gives. `byte` is the access's byte in the code (the
     /// descriptor's base included), `in_view` the part of it the range check
-    /// covers (all but SOFFSET).
+    /// covers (SOFFSET included, the descriptor's base not).
     // shortcut: every OOB_SELECT mode is taken as a check of each dword's
     // end (mode 3, the one the console compiler's tables use); an index
     // (`idxen`) is refused.

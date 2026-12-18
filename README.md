@@ -129,7 +129,7 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 | Variable | Values | Default (`run.sh`) | What it does |
 |---|---|---|---|
 | `MACBOX_PAIRED_WAVES` | `0`, `1` | `1` | Exact paired wave64-to-SIMD32 compute lowering (pairs console lanes `n` and `n+32` in one 32-lane Apple SIMD group). Fixes wave64 artifacts with zero refused shaders. |
-| `MACBOX_METAL_FAST_IR` | `nobounds`, `nan`, `1`, `0` | `nobounds` | Metal IR converter optimization mode. **`nobounds`** keeps NaN-to-zero and position invariance while dropping per-load bounds checks (~2× faster compute); on Apple 7–9 GPUs the bridge keeps the checks unless it is `nobounds_force`. Use `nan` to re-enable hardware bounds checks on all shaders. |
+| `MACBOX_METAL_FAST_IR` | `nobounds`, `nobounds_compute`, `nan`, `1`, `0` | `nobounds` | Metal IR converter optimization mode. **`nobounds`** keeps NaN-to-zero and position invariance while dropping per-load bounds checks (~2× faster compute). Use `nan` to re-enable hardware bounds checks on all shaders, or `nobounds_compute` to drop them in compute shaders only. |
 | `MACBOX_HOT_OPEN` | `0`, `2`..`64` | `4` (on Metal) | Pages written on `k` consecutive takes are left unguarded (for 360 takes) to avoid repeated write-fault overhead on hot descriptor heaps. |
 | `MACBOX_HEAP_DEFER_GUARD` | `0`, `1` | `0` | Opt-in (Metal): keeps descriptor-heap 64 KiB pages opened during a frame writable until frame rollover (or `MACBOX_HEAP_DEFER_MAX_SUBMITS`), cutting repeated intra-frame write faults and protection calls while rescanning only frame-opened pages. |
 | `MACBOX_HEAP_DEFER_MAX_SUBMITS` | integer | `64` | Maximum consecutive deferred descriptor-heap syncs before re-guarding when `MACBOX_HEAP_DEFER_GUARD=1` (caps scan cost during non-presenting sequences). |
@@ -325,7 +325,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METAL_HW_RT` | `0`, `1` | `0` | Experimental Metal hardware BLAS/TLAS acceleration structure builder. |
 | `MACBOX_METAL_HW_RT_SHADERS` | `0`, `1` | `0` | Route eligible RT shader sites to Metal hardware `RayQuery` (requires `MACBOX_METAL_HW_RT=1`). |
 | `MACBOX_METAL_HW_RT_ALL` | `0`, `1` | `0` | Lower all RT sites to opaque hardware `RayQuery` (experimental; heavier GPU cost). |
-| `MACBOX_METAL_FAST_IR` | `nobounds`, `nan`, `0`, `1`, `2`, `3` | `nobounds` | `libmetalirconverter` optimization mode (`nobounds` drops per-load bounds checks while keeping NaN-to-zero; `nan` adds bounds checks). |
+| `MACBOX_METAL_FAST_IR` | `nobounds`, `nobounds_compute`, `nan`, `0`, `1`, `2`, `3` | `nobounds` | `libmetalirconverter` optimization mode (`nobounds` drops per-load bounds checks while keeping NaN-to-zero; `nan` adds bounds checks; `nobounds_compute` adds them to vertex, mesh and fragment shaders only). |
 | `MACBOX_METAL_MTL4_COMPILER` | `0`, `1` | `1` (macOS 26+) | Use Metal 4 `MTL4Compiler` and `MTL4PipelineDataSetSerializer`/`MTL4Archive` for pipeline compilation and sharded disk caching (`0` forces Metal 3 `MTLBinaryArchive`). When unset, existing warm Metal 3 caches are preserved until migrated via `MACBOX_METAL_MTL4_COMPILER=1` or `prewarm.sh`. |
 | `MACBOX_METAL_MTL4_FLUSH_BATCH` | `1`..`4096` | `256` (`512` with `MACBOX_PREBUILD=1`) | New Metal 4 pipelines per serializer slot before scheduling an async shard flush. |
 | `MACBOX_METAL_REQ_TPG` | `0`, `1` | `1` | Set `requiredThreadsPerThreadgroup` on compute and mesh pipeline descriptors (macOS 26+). |

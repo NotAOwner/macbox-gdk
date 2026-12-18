@@ -62,7 +62,8 @@ Memory & Textures:
 
 GPU, Shaders & Streaming:
   --serial-compute <0|direct|pipeline|1>  Compute barrier mode (default: 0)
-  --fast-ir <nobounds|nan|0|1|2|3>        Metal IR converter fast mode (default: nobounds)
+  --fast-ir <nobounds|nobounds_compute|nan|0|1|2|3>
+                                  Metal IR converter fast mode (default: nobounds)
   --paired-waves | --no-paired-waves      Toggle paired wave64 compute lowering
   --shader-dir <dir>              Folder of replacement shaders (MACBOX_SHADER_OVERRIDE_DIR)
   --read-watch | --no-read-watch  Set MACBOX_READ_WATCH, which no code reads (no effect)

@@ -3,6 +3,9 @@
 set -eu
 cd "$(dirname "$0")/../.."
 root=$PWD
+
+# Check native fullscreen client layer ordering.
+sh tools/macos/test-fullscreen-layer-order.sh
 bridge="$root/target/metal"
 if [ -z "${WINE:-}" ]; then
     if [ "${MACBOX_WINE_ARM64:-0}" = 1 ]; then
