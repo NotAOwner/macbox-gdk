@@ -5,32 +5,89 @@ AudioDeviceID active at stream startup, so connecting Bluetooth headphones
 or switching the macOS output device mid-session leaves playback stuck on
 the original device until restart.
 
-For render streams opened on the current macOS default output device (unless
-MACBOX_AUDIO_FOLLOW_DEFAULT=0 is set), use kAudioUnitSubType_DefaultOutput
-so CoreAudio hot-switches output devices and resamples live, and query the
-unit's active device ID for stream, latency, and volume properties. Streams
-explicitly opened on a non-default render endpoint stay pinned to their
-requested HALOutput device.
+For render streams opened on the current macOS default output device
+(unless MACBOX_AUDIO_FOLLOW_DEFAULT=0 is set), bind to that device and
+listen on a serial dispatch queue for
+kAudioHardwarePropertyDefaultOutputDevice changes to rebuild and hot-swap
+the AudioUnit onto the new device (with brief retries for Bluetooth route
+handoff). Each AudioUnit renders through its own coreaudio_render_ctx so a
+newly started replacement unit outputs silence until the swap under
+stream->lock atomically deactivates the old unit's context, preventing
+two callbacks from consuming the same stream concurrently while leaving the
+original unit untouched if replacement fails. All accesses to stream->dead
+are serialized under default_streams_lock. Streams explicitly opened on a
+non-default render endpoint stay pinned to their requested HALOutput device.
 
 Like Wine, this patch is under the LGPL 2.1 or later. Applied by
 tools/macos/build-crossover-wine.sh.
 
-diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
 --- a/dlls/winecoreaudio.drv/coreaudio.c
 +++ b/dlls/winecoreaudio.drv/coreaudio.c
-@@ -85,6 +85,7 @@
+@@ -47,7 +47,10 @@
+ #include <AudioToolbox/AudioFormat.h>
+ #include <AudioToolbox/AudioConverter.h>
+ #include <AudioUnit/AudioUnit.h>
++#include <dispatch/dispatch.h>
+ #include <os/lock.h>
++#include <pthread.h>
++#include <time.h>
+ 
+ #undef LoadResource
+ #undef CompareString
+@@ -78,6 +81,12 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(coreaudio);
+ WINE_DECLARE_DEBUG_CHANNEL(winediag);
+ 
++struct coreaudio_render_ctx
++{
++    struct coreaudio_stream *stream;
++    BOOL active;
++};
++
+ struct coreaudio_stream
+ {
+     os_unfair_lock lock;
+@@ -85,6 +94,13 @@
      AudioConverterRef converter;
      AudioStreamBasicDescription dev_desc; /* audio unit format, not necessarily the same as fmt */
      AudioDeviceID dev_id;
++    AudioDeviceID bound_dev_id;
++    AudioDeviceID rebind_attempt_dev;
++    struct coreaudio_render_ctx *render_ctx;
 +    BOOL follow_default;
++    BOOL dead;
++    unsigned int rebind_active;
++    struct coreaudio_stream *next_default;
  
      EDataFlow flow;
      DWORD flags;
-@@ -500,8 +501,45 @@
+@@ -395,12 +411,13 @@
+         const AudioTimeStamp *ts, UInt32 bus, UInt32 nframes,
+         AudioBufferList *data)
+ {
+-    struct coreaudio_stream *stream = user;
++    struct coreaudio_render_ctx *ctx = user;
++    struct coreaudio_stream *stream = ctx->stream;
+     UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, lcl_offs_bytes;
+ 
+     os_unfair_lock_lock(&stream->lock);
+ 
+-    if(stream->playing){
++    if(stream->playing && ctx->active){
+         lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
+         to_copy_frames = min(nframes, stream->held_frames);
+         to_copy_bytes = to_copy_frames * stream->fmt->nBlockAlign;
+@@ -500,8 +517,53 @@
      return noErr;
  }
  
 -static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID adevid)
++static pthread_mutex_t default_streams_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t default_streams_cv = PTHREAD_COND_INITIALIZER;
++static struct coreaudio_stream *default_streams = NULL;
++static dispatch_queue_t default_rebind_queue = NULL;
++static BOOL default_listener_installed = FALSE;
++
 +static BOOL follow_default_output(void)
  {
 +    const char *env = getenv("MACBOX_AUDIO_FOLLOW_DEFAULT");
@@ -56,6 +113,8 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
 +    if (stream->follow_default) {
 +        AudioDeviceID cur = kAudioObjectUnknown;
 +        UInt32 size = sizeof(cur);
++        if (stream->bound_dev_id != kAudioObjectUnknown)
++            return stream->bound_dev_id;
 +        if (stream->unit &&
 +            AudioUnitGetProperty(stream->unit, kAudioOutputUnitProperty_CurrentDevice,
 +                                 kAudioUnitScope_Global, 0, &cur, &size) == noErr &&
@@ -68,23 +127,23 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
 +    return stream->dev_id;
 +}
 +
-+static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID adevid, BOOL follow_default)
++static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID adevid, BOOL use_default_au)
 +{
      AudioComponentInstance unit;
      AudioComponent comp;
      AudioComponentDescription desc;
-@@ -509,7 +547,9 @@
+@@ -509,7 +571,9 @@
  
      memset(&desc, 0, sizeof(desc));
      desc.componentType = kAudioUnitType_Output;
 -    desc.componentSubType = kAudioUnitSubType_HALOutput;
-+    desc.componentSubType = (dataflow == eRender && follow_default)
++    desc.componentSubType = (dataflow == eRender && use_default_au)
 +        ? kAudioUnitSubType_DefaultOutput
 +        : kAudioUnitSubType_HALOutput;
      desc.componentManufacturer = kAudioUnitManufacturer_Apple;
  
      if(!(comp = AudioComponentFindNext(NULL, &desc))){
-@@ -545,12 +585,14 @@
+@@ -545,12 +609,14 @@
          }
      }
  
@@ -94,7 +153,7 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
 -        WARN("Couldn't set audio unit device\n");
 -        AudioComponentInstanceDispose(unit);
 -        return NULL;
-+    if(!(dataflow == eRender && follow_default)){
++    if(!(dataflow == eRender && use_default_au)){
 +        sc = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
 +                kAudioUnitScope_Global, 0, &adevid, sizeof(adevid));
 +        if(sc != noErr){
@@ -105,19 +164,412 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
      }
  
      return unit;
-@@ -753,7 +795,10 @@
+@@ -721,6 +787,241 @@
+     return id;
+ }
+ 
++static HRESULT open_render_unit(struct coreaudio_stream *stream, AudioDeviceID target_dev,
++                                BOOL use_default_au, BOOL start_active,
++                                AudioComponentInstance *unit_out,
++                                struct coreaudio_render_ctx **ctx_out,
++                                AudioStreamBasicDescription *dev_desc_out)
++{
++    AudioComponentInstance unit;
++    AudioStreamBasicDescription desc;
++    AURenderCallbackStruct input;
++    struct coreaudio_render_ctx *ctx;
++    OSStatus sc;
++    HRESULT hr;
++
++    *unit_out = NULL;
++    *ctx_out = NULL;
++    ctx = calloc(1, sizeof(*ctx));
++    if (!ctx)
++        return E_OUTOFMEMORY;
++    ctx->stream = stream;
++    ctx->active = start_active;
++
++    unit = get_audiounit(eRender, target_dev, use_default_au);
++    if (!unit) {
++        free(ctx);
++        return AUDCLNT_E_DEVICE_INVALIDATED;
++    }
++
++    hr = ca_setup_audiounit(eRender, unit, stream->fmt, &desc, NULL);
++    if (FAILED(hr)) {
++        AudioComponentInstanceDispose(unit);
++        free(ctx);
++        return hr;
++    }
++
++    input.inputProcRefCon = ctx;
++    input.inputProc = ca_render_cb;
++    sc = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback,
++                              kAudioUnitScope_Input, 0, &input, sizeof(input));
++    if (sc != noErr) {
++        WARN("Couldn't set callback: %x\n", (int)sc);
++        AudioComponentInstanceDispose(unit);
++        free(ctx);
++        return osstatus_to_hresult(sc);
++    }
++
++    sc = AudioUnitInitialize(unit);
++    if (sc != noErr) {
++        WARN("Couldn't initialize: %x\n", (int)sc);
++        AudioComponentInstanceDispose(unit);
++        free(ctx);
++        return osstatus_to_hresult(sc);
++    }
++
++    /* we play audio continuously because AudioOutputUnitStart sometimes takes
++     * a while to return */
++    sc = AudioOutputUnitStart(unit);
++    if (sc != noErr) {
++        WARN("Unit failed to start: %x\n", (int)sc);
++        AudioComponentInstanceDispose(unit);
++        free(ctx);
++        return osstatus_to_hresult(sc);
++    }
++
++    *unit_out = unit;
++    *ctx_out = ctx;
++    *dev_desc_out = desc;
++    return S_OK;
++}
++
++static BOOL wait_stream_rebind_ms(struct coreaudio_stream *stream, unsigned int ms)
++{
++    struct timespec ts;
++    BOOL dead;
++
++    clock_gettime(CLOCK_REALTIME, &ts);
++    ts.tv_sec += ms / 1000;
++    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
++    if (ts.tv_nsec >= 1000000000L) {
++        ts.tv_sec++;
++        ts.tv_nsec -= 1000000000L;
++    }
++
++    pthread_mutex_lock(&default_streams_lock);
++    if (!stream->dead)
++        pthread_cond_timedwait(&default_streams_cv, &default_streams_lock, &ts);
++    dead = stream->dead;
++    pthread_mutex_unlock(&default_streams_lock);
++    return !dead;
++}
++
++static void rebind_default_streams(void)
++{
++    AudioDeviceID target;
++    int wait_tries;
++
++    pthread_mutex_lock(&default_streams_lock);
++    if (!default_streams) {
++        pthread_mutex_unlock(&default_streams_lock);
++        return;
++    }
++    pthread_mutex_unlock(&default_streams_lock);
++
++    for (wait_tries = 0; wait_tries < 4; ++wait_tries) {
++        target = default_output_dev_id();
++        if (target != kAudioObjectUnknown && device_has_channels(target, eRender))
++            break;
++        usleep(150000);
++    }
++
++    pthread_mutex_lock(&default_streams_lock);
++    for (;;) {
++        struct coreaudio_stream *s;
++        AudioComponentInstance new_unit = NULL, old_unit = NULL;
++        struct coreaudio_render_ctx *new_ctx = NULL, *old_ctx = NULL;
++        AudioStreamBasicDescription new_desc;
++        HRESULT hr = E_FAIL;
++        int attempt;
++
++        target = default_output_dev_id();
++        if (target == kAudioObjectUnknown || !device_has_channels(target, eRender))
++            break;
++
++        for (s = default_streams; s; s = s->next_default) {
++            if (!s->dead && s->bound_dev_id != target && s->rebind_attempt_dev != target)
++                break;
++        }
++        if (!s)
++            break;
++
++        s->rebind_active++;
++        s->rebind_attempt_dev = target;
++        pthread_mutex_unlock(&default_streams_lock);
++
++        for (attempt = 0; attempt < 3; ++attempt) {
++            if (default_output_dev_id() != target)
++                break;
++            hr = open_render_unit(s, target, FALSE, FALSE, &new_unit, &new_ctx, &new_desc);
++            if (SUCCEEDED(hr))
++                break;
++            if (default_output_dev_id() != target)
++                break;
++            if (!wait_stream_rebind_ms(s, 150))
++                break;
++        }
++
++        if (SUCCEEDED(hr) && new_unit) {
++            pthread_mutex_lock(&default_streams_lock);
++            if (!s->dead) {
++                os_unfair_lock_lock(&s->lock);
++                old_unit = s->unit;
++                old_ctx = s->render_ctx;
++                if (old_ctx)
++                    old_ctx->active = FALSE;
++                new_ctx->active = TRUE;
++                s->unit = new_unit;
++                s->render_ctx = new_ctx;
++                s->dev_desc = new_desc;
++                s->bound_dev_id = target;
++                new_unit = NULL;
++                new_ctx = NULL;
++                os_unfair_lock_unlock(&s->lock);
++            }
++            pthread_mutex_unlock(&default_streams_lock);
++
++            if (old_unit) {
++                AudioOutputUnitStop(old_unit);
++                AudioComponentInstanceDispose(old_unit);
++            }
++            free(old_ctx);
++            if (new_unit) {
++                AudioOutputUnitStop(new_unit);
++                AudioComponentInstanceDispose(new_unit);
++            }
++            free(new_ctx);
++        }
++
++        pthread_mutex_lock(&default_streams_lock);
++        s->rebind_active--;
++        pthread_cond_broadcast(&default_streams_cv);
++    }
++    pthread_mutex_unlock(&default_streams_lock);
++}
++
++static void ensure_default_listener_locked(void)
++{
++    AudioObjectPropertyAddress addr = {
++        kAudioHardwarePropertyDefaultOutputDevice,
++        kAudioObjectPropertyScopeGlobal,
++        kAudioObjectPropertyElementMain
++    };
++    OSStatus sc;
++
++    if (default_listener_installed)
++        return;
++
++    default_rebind_queue = dispatch_queue_create("org.macbox.coreaudio.default-output", DISPATCH_QUEUE_SERIAL);
++    if (!default_rebind_queue)
++        return;
++
++    sc = AudioObjectAddPropertyListenerBlock(
++        kAudioObjectSystemObject,
++        &addr,
++        default_rebind_queue,
++        ^(UInt32 count, const AudioObjectPropertyAddress *addrs) {
++            (void)count;
++            (void)addrs;
++            pthread_mutex_lock(&default_streams_lock);
++            for (struct coreaudio_stream *s = default_streams; s; s = s->next_default)
++                s->rebind_attempt_dev = kAudioObjectUnknown;
++            pthread_mutex_unlock(&default_streams_lock);
++            rebind_default_streams();
++        });
++    if (sc != noErr)
++        WARN("Couldn't add default output listener: %x\n", (int)sc);
++    else
++        default_listener_installed = TRUE;
++}
++
++static void register_default_stream(struct coreaudio_stream *stream)
++{
++    AudioDeviceID latest_default;
++
++    pthread_mutex_lock(&default_streams_lock);
++    ensure_default_listener_locked();
++    stream->next_default = default_streams;
++    default_streams = stream;
++    latest_default = default_output_dev_id();
++    if (latest_default != kAudioObjectUnknown && latest_default != stream->bound_dev_id && default_rebind_queue) {
++        dispatch_async(default_rebind_queue, ^{
++            rebind_default_streams();
++        });
++    }
++    pthread_mutex_unlock(&default_streams_lock);
++}
++
+ static NTSTATUS unix_create_stream(void *args)
+ {
+     struct create_stream_params *params = args;
+@@ -753,60 +1054,70 @@
      if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
          stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
  
 -    if(!(stream->unit = get_audiounit(stream->flow, stream->dev_id))){
+-        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
+-        goto end;
+-    }
++    stream->bound_dev_id = kAudioObjectUnknown;
++    stream->rebind_attempt_dev = kAudioObjectUnknown;
 +    stream->follow_default = stream->flow == eRender
 +        && follow_default_output()
 +        && stream->dev_id == default_output_dev_id();
-+    if(!(stream->unit = get_audiounit(stream->flow, stream->dev_id, stream->follow_default))){
-         params->result = AUDCLNT_E_DEVICE_INVALIDATED;
-         goto end;
+ 
+-    params->result = ca_setup_audiounit(stream->flow, stream->unit, stream->fmt, &stream->dev_desc, &stream->converter);
+-    if(FAILED(params->result)) goto end;
++    if(stream->flow == eRender){
++        AudioDeviceID target_dev = stream->dev_id;
++        BOOL use_default_au = stream->follow_default && target_dev == kAudioObjectUnknown;
+ 
+-    input.inputProcRefCon = stream;
+-    if(stream->flow == eCapture){
++        params->result = open_render_unit(stream, target_dev, use_default_au, TRUE,
++                                          &stream->unit, &stream->render_ctx, &stream->dev_desc);
++        if(FAILED(params->result)) goto end;
++        stream->bound_dev_id = target_dev;
++    }else{
++        if(!(stream->unit = get_audiounit(stream->flow, stream->dev_id, FALSE))){
++            params->result = AUDCLNT_E_DEVICE_INVALIDATED;
++            goto end;
++        }
++
++        params->result = ca_setup_audiounit(stream->flow, stream->unit, stream->fmt, &stream->dev_desc, &stream->converter);
++        if(FAILED(params->result)) goto end;
++
++        input.inputProcRefCon = stream;
+         input.inputProc = ca_capture_cb;
+         sc = AudioUnitSetProperty(stream->unit, kAudioOutputUnitProperty_SetInputCallback,
+                                   kAudioUnitScope_Output, 1, &input, sizeof(input));
+-    }else{
+-        input.inputProc = ca_render_cb;
+-        sc = AudioUnitSetProperty(stream->unit, kAudioUnitProperty_SetRenderCallback,
+-                                  kAudioUnitScope_Input, 0, &input, sizeof(input));
+-    }
+-    if(sc != noErr){
+-        WARN("Couldn't set callback: %x\n", (int)sc);
+-        params->result = osstatus_to_hresult(sc);
+-        goto end;
+-    }
++        if(sc != noErr){
++            WARN("Couldn't set callback: %x\n", (int)sc);
++            params->result = osstatus_to_hresult(sc);
++            goto end;
++        }
+ 
+-    if (stream->flow == eCapture) {
+-        /* On 10.14 and later:
+-         * Check the audio capture/microphone authorization status, and explicitly
+-         * request it if the user hasn't previously granted or denied permission.
+-         */
+-        int authstatus = CoreAudio_get_capture_authorization_status();
+-        TRACE("Audio capture authorization status: %d\n", authstatus);
++        {
++            /* On 10.14 and later:
++             * Check the audio capture/microphone authorization status, and explicitly
++             * request it if the user hasn't previously granted or denied permission.
++             */
++            int authstatus = CoreAudio_get_capture_authorization_status();
++            TRACE("Audio capture authorization status: %d\n", authstatus);
+ 
+-        if (authstatus == NOT_DETERMINED)
+-            authstatus = CoreAudio_request_capture_authorization();
++            if (authstatus == NOT_DETERMINED)
++                authstatus = CoreAudio_request_capture_authorization();
+ 
+-        if (authstatus == 0)
+-            ERR_(winediag)("Microphone/audio capture permission was denied. "
+-                           "This can be enabled under Security & Privacy in System Preferences.\n");
+-    }
++            if (authstatus == 0)
++                ERR_(winediag)("Microphone/audio capture permission was denied. "
++                               "This can be enabled under Security & Privacy in System Preferences.\n");
++        }
+ 
+-    sc = AudioUnitInitialize(stream->unit);
+-    if(sc != noErr){
+-        WARN("Couldn't initialize: %x\n", (int)sc);
+-        params->result = osstatus_to_hresult(sc);
+-        goto end;
+-    }
++        sc = AudioUnitInitialize(stream->unit);
++        if(sc != noErr){
++            WARN("Couldn't initialize: %x\n", (int)sc);
++            params->result = osstatus_to_hresult(sc);
++            goto end;
++        }
+ 
+-    /* we play audio continuously because AudioOutputUnitStart sometimes takes
+-     * a while to return */
+-    sc = AudioOutputUnitStart(stream->unit);
+-    if(sc != noErr){
+-        WARN("Unit failed to start: %x\n", (int)sc);
+-        params->result = osstatus_to_hresult(sc);
+-        goto end;
++        /* we play audio continuously because AudioOutputUnitStart sometimes takes
++         * a while to return */
++        sc = AudioOutputUnitStart(stream->unit);
++        if(sc != noErr){
++            WARN("Unit failed to start: %x\n", (int)sc);
++            params->result = osstatus_to_hresult(sc);
++            goto end;
++        }
      }
-@@ -1129,7 +1174,7 @@
+ 
+     size = stream->bufsize_frames * stream->fmt->nBlockAlign;
+@@ -821,12 +1132,18 @@
+         stream->cap_bufsize_frames = muldiv(params->duration, stream->dev_desc.mSampleRate, 10000000);
+         stream->cap_buffer = malloc(stream->cap_bufsize_frames * stream->fmt->nBlockAlign);
+     }
++    if(stream->follow_default)
++        register_default_stream(stream);
+     params->result = S_OK;
+ 
+ end:
+     if(FAILED(params->result)){
+         if(stream->converter) AudioConverterDispose(stream->converter);
+-        if(stream->unit) AudioComponentInstanceDispose(stream->unit);
++        if(stream->unit){
++            AudioOutputUnitStop(stream->unit);
++            AudioComponentInstanceDispose(stream->unit);
++        }
++        free(stream->render_ctx);
+         free(stream->fmt);
+         free(stream);
+     } else {
+@@ -849,10 +1166,27 @@
+         NtClose(params->timer_thread);
+     }
+ 
++    if(stream->follow_default){
++        struct coreaudio_stream **pp;
++        pthread_mutex_lock(&default_streams_lock);
++        for(pp = &default_streams; *pp; pp = &(*pp)->next_default){
++            if(*pp == stream){
++                *pp = stream->next_default;
++                break;
++            }
++        }
++        stream->dead = TRUE;
++        pthread_cond_broadcast(&default_streams_cv);
++        while(stream->rebind_active > 0)
++            pthread_cond_wait(&default_streams_cv, &default_streams_lock);
++        pthread_mutex_unlock(&default_streams_lock);
++    }
++
+     if(stream->unit){
+         AudioOutputUnitStop(stream->unit);
+         AudioComponentInstanceDispose(stream->unit);
+     }
++    free(stream->render_ctx);
+ 
+     if(stream->converter) AudioConverterDispose(stream->converter);
+     free(stream->resamp_buffer);
+@@ -1129,7 +1463,7 @@
      AudioComponentInstance unit;
      const AudioDeviceID dev_id = dev_id_from_device(params->device);
  
@@ -126,34 +578,25 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
  
      converter = NULL;
      params->result = ca_setup_audiounit(params->flow, unit, params->fmt_in, &dev_desc, &converter);
-@@ -1269,6 +1314,7 @@
- {
-     AudioObjectPropertyAddress addr;
-     AudioStreamID *ids;
-+    AudioDeviceID dev_id;
-     UInt32 size;
-     OSStatus sc;
-     int nstreams, i;
-@@ -1277,7 +1323,8 @@
+@@ -1277,7 +1611,7 @@
      addr.mElement = 0;
      addr.mSelector = kAudioDevicePropertyStreams;
  
 -    sc = AudioObjectGetPropertyDataSize(stream->dev_id, &addr, 0, NULL, &size);
-+    dev_id = current_stream_dev_id(stream);
-+    sc = AudioObjectGetPropertyDataSize(dev_id, &addr, 0, NULL, &size);
++    sc = AudioObjectGetPropertyDataSize(current_stream_dev_id(stream), &addr, 0, NULL, &size);
      if(sc != noErr){
          WARN("Unable to get size for _Streams property: %x\n", (int)sc);
          return osstatus_to_hresult(sc);
-@@ -1287,7 +1334,7 @@
+@@ -1287,7 +1621,7 @@
      if(!ids)
          return E_OUTOFMEMORY;
  
 -    sc = AudioObjectGetPropertyData(stream->dev_id, &addr, 0, NULL, &size, ids);
-+    sc = AudioObjectGetPropertyData(dev_id, &addr, 0, NULL, &size, ids);
++    sc = AudioObjectGetPropertyData(current_stream_dev_id(stream), &addr, 0, NULL, &size, ids);
      if(sc != noErr){
          WARN("Unable to get _Streams property: %x\n", (int)sc);
          free(ids);
-@@ -1332,7 +1379,7 @@
+@@ -1332,7 +1666,7 @@
      addr.mElement = 0;
  
      size = sizeof(latency);
@@ -162,17 +605,28 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
      if(sc != noErr){
          WARN("Couldn't get _Latency property: %x\n", (int)sc);
          os_unfair_lock_unlock(&stream->lock);
-@@ -1755,7 +1802,8 @@
+@@ -1754,19 +2088,26 @@
+         kAudioObjectPropertyScopeGlobal,
          kAudioObjectPropertyElementMain
      };
++    AudioDeviceID dev_id;
++    UINT32 channels;
  
 -    sc = AudioObjectSetPropertyData(stream->dev_id, &prop_addr, 0, NULL, sizeof(float), &level);
-+    const AudioDeviceID dev_id = current_stream_dev_id(stream);
++    os_unfair_lock_lock(&stream->lock);
++    dev_id = current_stream_dev_id(stream);
++    channels = stream->fmt->nChannels;
++    os_unfair_lock_unlock(&stream->lock);
++
 +    sc = AudioObjectSetPropertyData(dev_id, &prop_addr, 0, NULL, sizeof(float), &level);
      if (sc == noErr)
          level = 1.0f;
      else
-@@ -1766,7 +1814,7 @@
+         WARN("Couldn't set master volume, applying it directly to the channels: %x\n", (int)sc);
+ 
+-    for (i = 1; i <= stream->fmt->nChannels; ++i) {
++    for (i = 1; i <= channels; ++i) {
+         const float vol = level * params->session_volumes[i - 1] * params->volumes[i - 1];
  
          prop_addr.mElement = i;
  

@@ -97,7 +97,15 @@ fi
 # neither applies nor reverses stops the build.
 for p in $PATCHES; do
   patch -d "$SRC" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
-  patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || { echo "${p:t} does not apply to CrossOver $VERSION" >&2; exit 1; }
+  if ! patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1; then
+    if [[ ${p:t} == coreaudio-follow-default-output.patch ]]; then
+      echo "upgrading ${p:t}"
+      sh "${0:A:h}/upgrade-coreaudio.sh" "$SRC"
+      continue
+    fi
+    echo "${p:t} does not apply to CrossOver $VERSION" >&2
+    exit 1
+  fi
   echo "applying ${p:t}"
   patch -d "$SRC" -p1 -f -s < "$p"
 done

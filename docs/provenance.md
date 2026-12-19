@@ -10,6 +10,7 @@
 | Wave synchronization and shader regressions | Inherited implementation notes attribute some workloads to observations of title shaders. The tests construct instructions and use a CPU model. Independent source authorization remains undocumented for these observations. |
 | Console shader-container layouts | `crates/gdk-shader/src/native.rs` records layouts observed in shipped titles. The repository does not document authorization for the original samples or an independent derivation. |
 | BCPack constant tables | `crates/gdk-formats/src/bcpack-tables.bin` (77,982 bytes) holds the static rANS probability models, rank tables, BC7 control codes, and dictionaries required to decode console BCPack DirectStorage streams (explicitly exempted in `xtask/src/policy.rs`). |
+| Frame generation present-pass color guard (`guard_color` / `fg_guard_fragment`) | Adapted from [`sahib453/WinMac`](https://github.com/sahib453/WinMac) (`tools/macos/metal-bridge.sh`), originally authored by `sahib453` under the GNU General Public License v3.0 (`GPL-3.0`): introduced in commit `667c877318b09c4181b23fd642bbe011c3854e3a` and factored into `guard_color` in commit `efe23a2d8d662cc250c5cffbaade39da4402fe09`. |
 
 Changes to the imported source on December 1, 2026 include store entitlement handling, diagnostic output checks, replacement loader test inputs and removal of a benchmark attributed to title shader disassembly. Keep upstream notices with redistributed files. Resolve the outstanding source and license questions before publishing the full workspace.
 

@@ -225,8 +225,16 @@ pub(crate) struct MetalPipeline {
     pub(crate) writes_buf_uavs: bool,
     /// True if any stage in this pipeline writes raw title memory.
     pub(crate) writes_title_memory: bool,
-    /// The compute or render pipeline.
+    /// The compute or render pipeline (a render pipeline's is
+    /// `render`'s, which owns it).
     pub(crate) handle: Handle,
+    /// A render pipeline as the bridge made it, with its lazy
+    /// rectangle-list variant; `None` for compute.
+    render: Option<Arc<SharedRender>>,
+    /// diagnostics: its render pipeline's line in `MACBOX_PIPELINE_LOG`
+    /// ([`render_log`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) render_log: Option<String>,
     /// A compute program's or a mesh program's thread-group size.
     pub(crate) threads: [u64; 3],
     /// The depth-stencil state (0: none, for compute).
@@ -248,46 +256,40 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+}
+
+/// A render pipeline as the bridge made it, owned by the title pipelines
+/// that draw with it: released (once no list names it) when the last of
+/// them goes.
+pub(crate) struct SharedRender {
+    handle: Handle,
+    /// A mesh or geometry program's thread-group sizes.
+    threads: [u64; 3],
     /// Lazy `rectangle_gs` variant for no-input-layout `TRIANGLE`-topology PSOs
     /// that the title draws with `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12X).
     rect_gs_src: std::sync::Mutex<Option<Box<RectGsSource>>>,
     rect_gs: std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
 }
 
-struct RectGsSource {
-    vs_dxil: Vec<u8>,
-    vs_container: Vec<u8>,
-    ps_container: Option<Vec<u8>>,
-    targets: RenderTargets,
-    /// When the last lazy build was attempted (compile failures are retried
-    /// at most once a second, never negative-cached: they can be transient
-    /// compiler-service interruptions, unlike translation failures).
-    last_try: Option<std::time::Instant>,
-}
-
-impl MetalPipeline {
-    /// Releases Metal handles immediately instead of deferring through `bury()`.
-    /// Only safe when the pipeline was never referenced by any command buffer
-    /// (e.g., offline prebuild).
-    pub(crate) fn release_now(mut self) {
-        if let Some(m) = crate::metal::metal_if_loaded() {
-            for h in [self.handle, self.depth] {
-                if h != 0 {
-                    m.release(h);
-                }
-            }
+impl SharedRender {
+    fn new(handle: Handle, threads: [u64; 3], rect_gs_src: Option<Box<RectGsSource>>) -> SharedRender {
+        SharedRender {
+            handle,
+            threads,
+            rect_gs_src: std::sync::Mutex::new(rect_gs_src),
+            rect_gs: std::sync::OnceLock::new(),
         }
-        self.handle = 0;
-        self.depth = 0;
     }
 
-    /// Returns the Metal handle and geometry sizes for drawing this pipeline
-    /// with `RECTANGLE_LIST`, lazily building a `rectangle_gs` variant if it
-    /// was created as a no-input-layout `TRIANGLE` PSO.
-    pub(crate) fn rect_geometry(&self) -> Option<(Handle, GeometrySizes)> {
-        if let Some(s) = self.geometry {
-            return Some((self.handle, s));
-        }
+    /// Its pipeline and the rectangle-list pipeline made on its first such
+    /// draw ([`MetalPipeline::rect_geometry`]), those there are.
+    fn owned(&self) -> Vec<Handle> {
+        let rect = self.rect_gs.get().copied().flatten().map(|(h, _)| h);
+        [Some(self.handle), rect].into_iter().flatten().filter(|&h| h != 0).collect()
+    }
+
+    /// The lazy rectangle-list variant ([`MetalPipeline::rect_geometry`]).
+    fn rect_geometry(&self) -> Option<(Handle, GeometrySizes)> {
         if let Some(cached) = self.rect_gs.get() {
             return *cached;
         }
@@ -325,14 +327,191 @@ impl MetalPipeline {
             )
             .ok()
         });
-        let Some(p) = built else {
-            return None;
-        };
+        let p = built?;
         MADE[3].fetch_add(1, Ordering::Relaxed);
         let done = Some((p.handle, p.threads));
         let _ = self.rect_gs.set(done);
         *guard = None;
         self.rect_gs.get().copied().flatten()
+    }
+}
+
+impl SharedRender {
+    /// Its pipeline's handle.
+    #[cfg(all(test, macbox_dxc_metal))]
+    pub(crate) fn handle(&self) -> Handle {
+        self.handle
+    }
+}
+
+/// `MACBOX_METAL_SHARED_PSO=1`: title pipelines whose render pipelines
+/// would be made of the same arguments ([`crate::metal::render_key`]) share
+/// one; each keeps its own depth-stencil state and per-draw state. Off by
+/// default. Nothing kept on disk depends on it.
+fn shared_pso() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_METAL_SHARED_PSO").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("MACBOX_METAL_SHARED_PSO=1: title pipelines that differ only in per-draw state share a render pipeline");
+        }
+        on
+    })
+}
+
+/// Render pipelines shared ([`shared_pso`]): vertex, mesh, geometry.
+static SHARED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Render pipelines a title pipeline took from another instead of making
+/// one: vertex, mesh, geometry.
+pub(crate) fn shared() -> [u64; 3] {
+    SHARED.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+/// The render pipelines title pipelines hold, by render key.
+static RENDERS: std::sync::LazyLock<Shared<SharedRender>> = std::sync::LazyLock::new(Shared::default);
+
+/// A render pipeline for `program` and `fragment` with `targets` and
+/// `inputs`: with `share`, one a title pipeline already holds for the same
+/// arguments (and whether it was), else a new one.
+pub(crate) fn render_shared(
+    m: &crate::metal::Metal,
+    share: bool,
+    program: Program<'_>,
+    fragment: Option<&[u8]>,
+    targets: &RenderTargets,
+    inputs: &[VertexInput],
+    rect_gs_src: Option<Box<RectGsSource>>,
+) -> Result<(Arc<SharedRender>, bool), String> {
+    let make = || {
+        let p = m.render_pipeline(program, fragment, targets, inputs)?;
+        Ok(Arc::new(SharedRender::new(p.handle, p.threads, rect_gs_src)))
+    };
+    if !share {
+        return make().map(|r| (r, false));
+    }
+    RENDERS.get_or_make(crate::metal::render_key(program, fragment, targets, inputs), make)
+}
+
+/// Values made once per key and shared while anything holds them: a slot
+/// per key, locked while its value is made, so that workers asking for one
+/// key at once make it once; the map is locked only to find a slot.
+pub(crate) struct Shared<T> {
+    slots: std::sync::Mutex<std::collections::HashMap<[u8; 32], Arc<Slot<T>>>>,
+    /// Slots kept past which [`Shared::prune`] runs again.
+    prune_at: std::sync::atomic::AtomicUsize,
+}
+
+pub(crate) struct Slot<T> {
+    made: std::sync::Mutex<std::sync::Weak<T>>,
+}
+
+impl<T> Default for Shared<T> {
+    fn default() -> Self {
+        Shared { slots: std::sync::Mutex::default(), prune_at: std::sync::atomic::AtomicUsize::new(1024) }
+    }
+}
+
+impl<T> Shared<T> {
+    /// `key`'s value while something holds it (`true`), else `make`'s (not
+    /// kept when it fails).
+    pub(crate) fn get_or_make(
+        &self,
+        key: [u8; 32],
+        make: impl FnOnce() -> Result<Arc<T>, String>,
+    ) -> Result<(Arc<T>, bool), String> {
+        let slot = self.slot(key);
+        let mut made = slot.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = made.upgrade() {
+            return Ok((v, true));
+        }
+        let v = make()?;
+        *made = Arc::downgrade(&v);
+        Ok((v, false))
+    }
+
+    /// `key`'s slot, made if there is none. Prunes first once the slots
+    /// pass a size (twice what the last pruning left, at least 1024).
+    fn slot(&self, key: [u8; 32]) -> Arc<Slot<T>> {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.len() >= self.prune_at.load(Ordering::Relaxed) {
+            Self::prune_locked(&mut slots);
+            self.prune_at.store((slots.len() * 2).max(1024), Ordering::Relaxed);
+        }
+        slots.entry(key).or_insert_with(|| Arc::new(Slot { made: std::sync::Mutex::new(std::sync::Weak::new()) })).clone()
+    }
+
+    /// Drops the slots nothing holds: none a worker has taken (it holds an
+    /// `Arc` of it, taken under this lock) and none whose value lives.
+    #[cfg(test)]
+    fn prune(&self) {
+        Self::prune_locked(&mut self.slots.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn prune_locked(slots: &mut std::collections::HashMap<[u8; 32], Arc<Slot<T>>>) {
+        slots.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot.made.try_lock().map_or(true, |made| made.strong_count() > 0)
+        });
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> usize {
+        self.slots.lock().unwrap().len()
+    }
+}
+
+impl Drop for SharedRender {
+    // Lists recorded or running may still use it (command buffers keep no
+    // references): released frames on (`metal::memory::bury`).
+    fn drop(&mut self) {
+        for h in self.owned() {
+            crate::metal::memory::bury(h);
+        }
+    }
+}
+
+pub(crate) struct RectGsSource {
+    vs_dxil: Vec<u8>,
+    vs_container: Vec<u8>,
+    ps_container: Option<Vec<u8>>,
+    targets: RenderTargets,
+    /// When the last lazy build was attempted (compile failures are retried
+    /// at most once a second, never negative-cached: they can be transient
+    /// compiler-service interruptions, unlike translation failures).
+    last_try: Option<std::time::Instant>,
+}
+
+impl MetalPipeline {
+    /// Releases Metal handles immediately instead of deferring through `bury()`.
+    /// Only safe when the pipeline was never referenced by any command buffer
+    /// (e.g., offline prebuild).
+    pub(crate) fn release_now(mut self) {
+        if let Some(m) = crate::metal::metal_if_loaded() {
+            // The render pipeline only if no other title pipeline holds it.
+            let render = self.render.take().and_then(|r| Arc::try_unwrap(r).ok());
+            let owned = render.as_ref().map(SharedRender::owned).unwrap_or_default();
+            let compute = if self.render.is_none() && self.compute { self.handle } else { 0 };
+            for h in owned.into_iter().chain([compute, self.depth]).filter(|&h| h != 0) {
+                m.release(h);
+            }
+            if let Some(mut r) = render {
+                r.handle = 0;
+                r.rect_gs = std::sync::OnceLock::new();
+            }
+        }
+        self.handle = 0;
+        self.depth = 0;
+    }
+
+    /// Returns the Metal handle and geometry sizes for drawing this pipeline
+    /// with `RECTANGLE_LIST`, lazily building a `rectangle_gs` variant if it
+    /// was created as a no-input-layout `TRIANGLE` PSO.
+    pub(crate) fn rect_geometry(&self) -> Option<(Handle, GeometrySizes)> {
+        if let Some(s) = self.geometry {
+            return Some((self.handle, s));
+        }
+        self.render.as_ref()?.rect_geometry()
     }
 }
 
@@ -388,9 +567,11 @@ fn vertex_inputs(inputs: &[D3D12_INPUT_ELEMENT_DESC]) -> Option<(Vec<VertexInput
 
 impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
-    // references): released frames on (`metal::memory::bury`).
+    // references): released frames on (`metal::memory::bury`). A render
+    // pipeline goes with the last title pipeline that holds it.
     fn drop(&mut self) {
-        for h in [self.handle, self.depth] {
+        let compute = if self.render.is_none() { self.handle } else { 0 };
+        for h in [compute, self.depth] {
             if h != 0 {
                 crate::metal::memory::bury(h);
             }
@@ -876,6 +1057,9 @@ impl MetalPipeline {
                     writes_buf_uavs,
                     writes_title_memory,
                     handle: p.handle,
+                    render: None,
+                    #[cfg(feature = "diagnostics")]
+                    render_log: None,
                     threads: p.threads,
                     depth: 0,
                     raster: Raster::default(),
@@ -885,8 +1069,6 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
-                    rect_gs_src: std::sync::Mutex::new(None),
-                    rect_gs: std::sync::OnceLock::new(),
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -906,7 +1088,7 @@ impl MetalPipeline {
         // those whose pixel shader reads non-provoking vertex values too).
         // Rectangle lists with input layouts run as plain vertex pipelines and
         // expand rectangles into triangles at submission (`primitive::expand_rects`).
-        let geometry = if inputs.is_empty() && g.topology.0 == RECTANGLES {
+        let geometry = if rect_list(g, &inputs) {
             if stages[0].1 != Visibility::Vertex {
                 return refuse(1, "a rectangle list without a vertex shader", shaders);
             }
@@ -938,13 +1120,6 @@ impl MetalPipeline {
             None if is_mesh => Program::Mesh(&containers[0]),
             None => Program::Vertex(&containers[0]),
         };
-        let pipeline = match m.render_pipeline(first, fragment, &targets, &inputs) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
-                return refuse(2, "render pipeline", shaders);
-            }
-        };
         let rect_gs_src = if !is_mesh
             && inputs.is_empty()
             && geometry.is_none()
@@ -959,6 +1134,19 @@ impl MetalPipeline {
             }))
         } else {
             None
+        };
+        let kind = if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 };
+        let (render, shared) = match render_shared(m, shared_pso(), first, fragment, &targets, &inputs, rect_gs_src) {
+            Ok((render, shared)) => {
+                if shared {
+                    SHARED[kind - 1].fetch_add(1, Ordering::Relaxed);
+                }
+                (render, shared)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
+                return refuse(2, "render pipeline", shaders);
+            }
         };
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
@@ -980,7 +1168,11 @@ impl MetalPipeline {
                 writes_title_memory = true;
             }
         }
-        Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
+        let threads = render.threads;
+        // Only the pipeline log says whether it was shared.
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = shared;
+        Some(count_made(kind, MetalPipeline {
             compute: false,
             mesh: is_mesh,
             writes_tex_uavs,
@@ -988,21 +1180,37 @@ impl MetalPipeline {
             reads_typed_buffer,
             writes_buf_uavs,
             writes_title_memory,
-            handle: pipeline.handle,
-            threads: pipeline.threads,
+            handle: render.handle,
+            threads,
+            render: Some(render),
+            #[cfg(feature = "diagnostics")]
+            render_log: Some(render_log(&crate::metal::render_key(first, fragment, &targets, &inputs), shared)),
             depth,
             // UAV writes (atomics, counters) are not scene geometry.
             raster: Raster { scene: raster.scene && !writes_tex_uavs && !writes_buf_uavs && !writes_title_memory, ..raster },
             layout,
             stages,
-            geometry: geometry.map(|_| pipeline.threads),
+            geometry: geometry.map(|_| threads),
             vertex_slots,
             rect_inputs,
             static_samplers,
-            rect_gs_src: std::sync::Mutex::new(rect_gs_src),
-            rect_gs: std::sync::OnceLock::new(),
         }))
     }
+}
+
+/// diagnostics: a render pipeline's line in `MACBOX_PIPELINE_LOG`: its
+/// render key ([`crate::metal::render_key`]) and whether another title
+/// pipeline had made it (`shared`) or this one did (`made`).
+#[cfg(feature = "diagnostics")]
+fn render_log(key: &[u8; 32], shared: bool) -> String {
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{hex}\t{}", if shared { "shared" } else { "made" })
+}
+
+/// A rectangle list without an input layout: drawn through the geometry
+/// program that adds each rectangle's fourth corner.
+fn rect_list(g: &GraphicsState, inputs: &[VertexInput]) -> bool {
+    inputs.is_empty() && g.topology.0 == RECTANGLES
 }
 
 /// Counts a pipeline made of kind `kind` (compute, vertex, mesh, geometry).
@@ -1134,6 +1342,267 @@ mod tests {
         assert_eq!(slots, 1);
         assert_eq!(inputs[0].offset, 0);
         assert_eq!(inputs[1].offset, 4);
+    }
+
+    /// A subobject as a pipeline stream holds it: its kind, then its data.
+    #[repr(C, align(8))]
+    struct Sub<T>(u32, T);
+
+    fn read<T>(g: &mut GraphicsState, kind: u32, data: T) {
+        let sub = Sub(kind, data);
+        // SAFETY: a whole subobject of `kind`.
+        unsafe { g.read(kind, std::ptr::from_ref(&sub).cast()) };
+    }
+
+    /// One colour target (RGBA8), depth (D32S8), triangles, no input layout.
+    fn base_state() -> GraphicsState {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28);
+        g.depth_format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(20);
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g
+    }
+
+    /// The render key of a title pipeline with `g` and made-up programs.
+    fn key_of(g: &GraphicsState) -> [u8; 32] {
+        let (targets, ..) = graphics(g).expect("a state Metal takes");
+        let (inputs, ..) = vertex_inputs(&g.inputs).expect("an input layout Metal takes");
+        let first = if rect_list(g, &inputs) {
+            crate::metal::Program::Geometry { vertex: b"vertex", geometry: b"geometry" }
+        } else {
+            crate::metal::Program::Vertex(b"vertex")
+        };
+        crate::metal::render_key(first, Some(b"pixel"), &targets, &inputs)
+    }
+
+    /// What Metal sets per draw or keeps in a depth-stencil state of its
+    /// own (or does not have) is not part of the render pipeline.
+    #[test]
+    fn state_metal_sets_per_draw_leaves_the_render_key_alone() {
+        let base = key_of(&base_state());
+        let same: [(&str, fn(&mut GraphicsState)); 18] = [
+            ("depth test", |g| g.depth.DepthEnable = false.into()),
+            ("depth compare", |g| g.depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS),
+            ("depth write", |g| g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO),
+            ("stencil test", |g| g.depth.StencilEnable = true.into()),
+            ("stencil masks", |g| {
+                g.depth.StencilReadMask = 0x0f;
+                g.depth.StencilWriteMask = 0xf0;
+            }),
+            ("stencil ops", |g| {
+                g.depth.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+                g.depth.BackFace.StencilFunc = D3D12_COMPARISON_FUNC_EQUAL;
+            }),
+            ("cull", |g| g.rasterizer.CullMode = D3D12_CULL_MODE_FRONT),
+            ("winding", |g| g.rasterizer.FrontCounterClockwise = true.into()),
+            ("fill", |g| g.rasterizer.FillMode = D3D12_FILL_MODE_WIREFRAME),
+            ("depth bias", |g| g.rasterizer.DepthBias = 4),
+            ("slope bias", |g| g.rasterizer.SlopeScaledDepthBias = 1.5),
+            ("bias clamp", |g| g.rasterizer.DepthBiasClamp = 0.25),
+            ("depth clip", |g| g.rasterizer.DepthClipEnable = false.into()),
+            ("conservative", |g| {
+                g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+            }),
+            ("sample mask", |g| g.sample_mask = 1),
+            ("strip cut", |g| read(g, 13, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF.0)),
+            ("depth bounds", |g| {
+                read(g, 21, D3D12_DEPTH_STENCIL_DESC1 { DepthBoundsTestEnable: true.into(), ..Default::default() });
+            }),
+            ("quads drawn as triangles", |g| g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(QUADS)),
+        ];
+        for (what, change) in same {
+            let mut g = base_state();
+            change(&mut g);
+            assert!(g.describe() != base_state().describe(), "{what}: a title pipeline of its own");
+            assert_eq!(key_of(&g), base, "{what}: the same render pipeline");
+        }
+    }
+
+    /// What the render pipeline is compiled from changes its key.
+    #[test]
+    fn what_metal_compiles_changes_the_render_key() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let base = key_of(&base_state());
+        let other: [(&str, fn(&mut GraphicsState)); 13] = [
+            ("target format", |g| g.targets.RTFormats[0] = DXGI_FORMAT(10)),
+            ("target count", |g| {
+                g.targets.NumRenderTargets = 2;
+                g.targets.RTFormats[1] = DXGI_FORMAT(28);
+            }),
+            ("blending", |g| g.blend.RenderTarget[0].BlendEnable = true.into()),
+            ("blend factor", |g| {
+                g.blend.RenderTarget[0].BlendEnable = true.into();
+                g.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+            }),
+            ("blend operation", |g| {
+                g.blend.RenderTarget[0].BlendEnable = true.into();
+                g.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_MAX;
+            }),
+            ("write mask", |g| g.blend.RenderTarget[0].RenderTargetWriteMask = 1),
+            ("blend of a second target", |g| {
+                g.targets.NumRenderTargets = 2;
+                g.targets.RTFormats[1] = DXGI_FORMAT(28);
+                g.blend.IndependentBlendEnable = true.into();
+                g.blend.RenderTarget[1].RenderTargetWriteMask = 0;
+            }),
+            ("alpha to coverage", |g| g.blend.AlphaToCoverageEnable = true.into()),
+            ("depth format", |g| g.depth_format = DXGI_FORMAT(40)),
+            ("no depth", |g| g.depth_format = DXGI_FORMAT(0)),
+            ("samples", |g| g.samples.Count = 4),
+            ("lines", |g| g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE),
+            ("rectangles (a geometry program)", |g| g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECTANGLES)),
+        ];
+        for (what, change) in other {
+            let mut g = base_state();
+            change(&mut g);
+            assert!(key_of(&g) != base, "{what}: another render pipeline");
+        }
+        // An input layout, and an element of it.
+        let name = c"TEXCOORD";
+        let element = |format: i32, offset: u32| D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(name.as_ptr().cast()),
+            Format: DXGI_FORMAT(format),
+            AlignedByteOffset: offset,
+            ..Default::default()
+        };
+        let with = |e: D3D12_INPUT_ELEMENT_DESC| {
+            let mut g = base_state();
+            let layout = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: &e, NumElements: 1 };
+            read(&mut g, 12, layout);
+            key_of(&g)
+        };
+        let float2 = with(element(16, 0));
+        assert!(float2 != base, "an input layout");
+        assert!(with(element(2, 0)) != float2, "an element's format");
+        assert!(with(element(16, 8)) != float2, "an element's offset");
+        // The programs themselves.
+        let (targets, ..) = graphics(&base_state()).unwrap();
+        let key = |vs: &[u8], ps: Option<&[u8]>| {
+            crate::metal::render_key(crate::metal::Program::Vertex(vs), ps, &targets, &[])
+        };
+        assert_eq!(key(b"vertex", Some(b"pixel")), base);
+        assert!(key(b"vertex2", Some(b"pixel")) != base, "another vertex program");
+        assert!(key(b"vertex", Some(b"pixel2")) != base, "another pixel program");
+        assert!(key(b"vertex", None) != base, "no pixel program");
+        let mesh = crate::metal::render_key(crate::metal::Program::Mesh(b"vertex"), Some(b"pixel"), &targets, &[]);
+        assert!(mesh != base, "a mesh program of the same bytes");
+    }
+
+    /// Blending a target of an integer format is off on Metal, whatever the
+    /// title asks: the same render pipeline.
+    #[test]
+    fn blending_an_integer_target_is_the_same_render_pipeline() {
+        let mut g = base_state();
+        g.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(30);
+        let off = key_of(&g);
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        assert_eq!(key_of(&g), off);
+    }
+
+    /// A render pipeline owns the one a rectangle list is drawn with, made
+    /// on its first such draw: they are released together.
+    #[test]
+    fn a_render_pipeline_owns_its_lazy_rectangle_pipeline() {
+        let r = SharedRender::new(7, [0; 3], None);
+        assert_eq!(r.owned(), [7], "not made yet");
+        let _ = r.rect_gs.set(None);
+        assert_eq!(r.owned(), [7], "none could be made");
+        // Made-up handles: never released.
+        std::mem::forget(r);
+        let r = SharedRender::new(7, [0; 3], None);
+        let _ = r.rect_gs.set(Some((11, [1, 2, 3])));
+        assert_eq!(r.owned(), [7, 11]);
+        std::mem::forget(r);
+    }
+
+    /// Title pipelines that hold one render pipeline keep it alive.
+    #[test]
+    fn a_render_pipeline_lives_while_a_title_pipeline_holds_it() {
+        let r = Arc::new(SharedRender::new(0, [4, 2, 1], None));
+        let held = r.clone();
+        drop(r);
+        assert_eq!(held.threads, [4, 2, 1]);
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    /// One key, one making: later asks get what the first made while
+    /// anything holds it; a failure is not kept.
+    #[test]
+    fn a_key_is_made_once_while_held() {
+        let cache = Shared::<u32>::default();
+        let made = std::sync::atomic::AtomicUsize::new(0);
+        let make = |v: u32| {
+            made.fetch_add(1, Ordering::Relaxed);
+            Ok(Arc::new(v))
+        };
+        let (a, hit) = cache.get_or_make([1; 32], || make(10)).unwrap();
+        assert!(!hit);
+        let (b, hit) = cache.get_or_make([1; 32], || make(20)).unwrap();
+        assert!(hit && Arc::ptr_eq(&a, &b) && *b == 10);
+        let (c, _) = cache.get_or_make([2; 32], || make(30)).unwrap();
+        assert_eq!(*c, 30, "another key");
+        drop((a, b));
+        let (d, hit) = cache.get_or_make([1; 32], || make(40)).unwrap();
+        assert!(!hit && *d == 40, "made again once nothing held it");
+        assert!(cache.get_or_make([3; 32], || Err("refused".to_owned())).is_err());
+        let (e, hit) = cache.get_or_make([3; 32], || make(50)).unwrap();
+        assert!(!hit && *e == 50, "a failure is not kept");
+        assert_eq!(made.load(Ordering::Relaxed), 4);
+    }
+
+    /// Two workers asking for one key at once: one makes it, the other
+    /// waits and gets it.
+    #[test]
+    fn workers_asking_for_one_key_at_once_make_it_once() {
+        let cache = Arc::new(Shared::<u32>::default());
+        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let (cache, made) = (cache.clone(), made.clone());
+                std::thread::spawn(move || {
+                    cache
+                        .get_or_make([9; 32], || {
+                            made.fetch_add(1, Ordering::Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            Ok(Arc::new(7))
+                        })
+                        .unwrap()
+                        .0
+                })
+            })
+            .collect();
+        let got: Vec<Arc<u32>> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+        assert!(got.iter().all(|g| Arc::ptr_eq(g, &got[0])));
+    }
+
+    /// Pruning drops the keys nothing holds, never one a worker is making.
+    #[test]
+    fn pruning_keeps_a_key_being_made() {
+        let cache = Shared::<u32>::default();
+        let kept = cache.get_or_make([1; 32], || Ok(Arc::new(1))).unwrap().0;
+        drop(cache.get_or_make([2; 32], || Ok(Arc::new(2))).unwrap());
+        // A worker between taking key 3's slot and storing what it made.
+        let slot = cache.slot([3; 32]);
+        let making = slot.made.lock().unwrap();
+        cache.prune();
+        assert_eq!(cache.keys(), 2, "key 1 is held and key 3 is being made; key 2 is gone");
+        drop(making);
+        drop(slot);
+        drop(kept);
+        cache.prune();
+        assert_eq!(cache.keys(), 0);
+    }
+
+    /// diagnostics: a render pipeline in `MACBOX_PIPELINE_LOG`, by its
+    /// render key and whether another title pipeline had made it.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_pipeline_log_names_a_render_pipeline_by_its_key() {
+        let key = [0xab; 32];
+        assert_eq!(render_log(&key, true), format!("{}\tshared", "ab".repeat(32)));
+        assert_eq!(render_log(&[0; 32], false), format!("{}\tmade", "00".repeat(32)));
     }
 
     #[test]

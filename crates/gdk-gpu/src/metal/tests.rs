@@ -1322,6 +1322,70 @@ fn draw_triangle(name: &str, mesh: bool, record: Option<[u32; 3]>, declared_form
     m.release(pipeline.handle);
 }
 
+/// Two title pipelines whose state differs only in what Metal sets per
+/// draw share one render pipeline, and each draws with its own culling.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn title_pipelines_differing_in_culling_share_a_render_pipeline() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "title_pipelines_differing_in_culling_share_a_render_pipeline";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let first = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = format::mtl::RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let program = crate::metal::Program::Vertex(&first);
+    let make = || crate::pipeline::metal::render_shared(m, true, program, Some(&pixel), &targets, &[], None);
+    let (a, hit_a) = match make() {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let (b, hit_b) = make().expect("the second title pipeline");
+    assert!(!hit_a && hit_b, "made once, then shared");
+    assert_eq!(a.handle(), b.handle());
+    // Draw the full-screen triangle with no culling, then culling each face:
+    // one face keeps it, the other culls it, with the same render pipeline.
+    let mut drawn = Vec::new();
+    for cull in [0u64, 1, 2] {
+        let target = m
+            .texture(TextureArgs { kind: 2, format: format::mtl::RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("target");
+        let arguments: Vec<u8> = [0.25f32, 0.5, 0.75, 1.0].iter().flat_map(|c| c.to_le_bytes()).collect();
+        let mut s = Stream::default();
+        let attachment = stream::Attachment { texture: target.handle, load: 2, ..Default::default() };
+        s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+        s.render_pipeline(if cull == 2 { b.handle() } else { a.handle() }, 0);
+        s.raster(cull, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, 64, 64]]);
+        s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+        s.draw(3, 0, 3, 1, 0);
+        s.end_pass();
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+        drawn.push(pixels[..4] == [64, 128, 191, 255]);
+        m.release(target.handle);
+    }
+    assert!(drawn[0], "no culling draws");
+    assert!(drawn[1] != drawn[2], "culling one face keeps the triangle, the other culls it: {drawn:?}");
+    // One title pipeline gone, the other still draws with the pipeline.
+    drop(a);
+    assert!(b.handle() != 0);
+}
+
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures() {
@@ -7435,4 +7499,20 @@ fn in_pass_fragment_uav_barrier_and_merged_pass_split_order_reads_and_preserve_s
     for h in [wh.handle, ws.handle, scratch.handle, target.handle, writer.handle, reader_uav.handle, reader_srv.handle] {
         m.release(h);
     }
+}
+
+#[test]
+fn bridge_poll_gamepad_returns_bounded_state() {
+    let Some(m) = bridge("bridge_poll_gamepad_returns_bounded_state") else { return };
+    for slot in 0..4 {
+        if let Some((buttons, lt, rt, lx, ly, rx, ry)) = m.poll_gamepad(slot) {
+            assert_eq!(buttons & !0x3FFF, 0, "unexpected button bits {buttons:#x}");
+            assert!((0.0..=1.0).contains(&lt), "lt out of range: {lt}");
+            assert!((0.0..=1.0).contains(&rt), "rt out of range: {rt}");
+            for axis in [lx, ly, rx, ry] {
+                assert!((-1.0..=1.0).contains(&axis), "axis out of range: {axis}");
+            }
+        }
+    }
+    assert_eq!(m.errors(), 0);
 }

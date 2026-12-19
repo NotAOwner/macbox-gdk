@@ -76,6 +76,10 @@ cat <<'OBJC'
 #include <CommonCrypto/CommonDigest.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/hid/IOHIDLib.h>
+#include <IOKit/IOCFPlugIn.h>
+#include <IOKit/hid/IOHIDDevice.h>
+#include <IOKit/usb/IOUSBLib.h>
+#include <strings.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -2681,7 +2685,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with MACBOX_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, fg_guard_pipeline, overlay_pipeline, fps_hud_pipeline;
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -2703,6 +2707,27 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
     "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "}\n"
+    // Present-pass FG color guard adapted from sahib453/WinMac (GPL-3.0,
+    // commits 667c877318b09c4181b23fd642bbe011c3854e3a and
+    // efe23a2d8d662cc250c5cffbaade39da4402fe09); see docs/provenance.md.
+    "inline float3 guard_color(float3 m, float3 a, float3 b) {\n"
+    "    float3 center = (a + b) * 0.5f;\n"
+    "    float3 luma = float3(0.2126f, 0.7152f, 0.0722f);\n"
+    "    float change = dot(abs(a - b), luma);\n"
+    "    float error = dot(m - center, luma);\n"
+    "    float agree = 1.0f - smoothstep(0.065f, 0.21f, change);\n"
+    "    float reject = smoothstep(0.008f, 0.038f, abs(error) - 0.6f * change);\n"
+    "    float highlight = smoothstep(0.81f, 0.94f, dot(m, luma)) * smoothstep(0.02f, 0.08f, error);\n"
+    "    return mix(m, center, agree * reject * (1.0f - highlight));\n"
+    "}\n"
+    "fragment float4 fg_guard_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]]) {\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    float3 m = mid.sample(s, v.uv).rgb;\n"
+    "    float3 a = prev.sample(s, v.uv).rgb;\n"
+    "    float3 b = curr.sample(s, v.uv).rgb;\n"
+    "    return float4(guard_color(m, a, b), 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
@@ -3315,6 +3340,16 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     os_unfair_lock_unlock(&hud_lock);
 }
 
+static int fg_guard_env_on(const char *e)
+{
+    return e && (!strcmp(e, "1") || !strcasecmp(e, "on") || !strcasecmp(e, "true"));
+}
+
+static int fg_guard_should_apply(int cur_kind, int reset_fg, int guard_enabled, int has_prev, int has_curr)
+{
+    return !cur_kind && !reset_fg && guard_enabled && has_prev && has_curr;
+}
+
 static id<MTLRenderPipelineState> make_present_pipeline(void)
 {
     if (present_pipeline) return present_pipeline;
@@ -3329,6 +3364,14 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.fragmentFunction = [library newFunctionWithName:@"present_fragment"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    // Opt-in present-pass color guard to reject inconsistent interpolated outlier
+    // pixels behind fast-moving objects (enable with MACBOX_METALFX_FG_GUARD=1).
+    if (fg_guard_env_on(getenv("MACBOX_METALFX_FG_GUARD"))) {
+        d.fragmentFunction = [library newFunctionWithName:@"fg_guard_fragment"];
+        fg_guard_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        fprintf(stderr, "macbox_metal: FG color guard %s\n",
+                fg_guard_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
+    }
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
     d.fragmentFunction = [library newFunctionWithName:@"overlay_fragment"];
     d.colorAttachments[0].blendingEnabled = YES;
@@ -3392,11 +3435,11 @@ static u64 fg_cmd_depth_w, fg_cmd_depth_h, fg_cmd_depth_fmt, fg_cmd_depth_usage;
 static id<MTLTexture> fg_cmd_motion;
 static u64 fg_cmd_mv_w, fg_cmd_mv_h, fg_cmd_mv_fmt, fg_cmd_mv_usage;
 static id<MTLTexture> fg_prev_color;
-static u64 fg_prev_w, fg_prev_h, fg_prev_fmt, fg_prev_usage;
+static u64 fg_prev_w, fg_prev_h, fg_prev_fmt, fg_prev_usage, fg_prev_done;
 static id<MTLTexture> fg_curr_color;
-static u64 fg_curr_w, fg_curr_h, fg_curr_fmt, fg_curr_usage;
+static u64 fg_curr_w, fg_curr_h, fg_curr_fmt, fg_curr_usage, fg_curr_done;
 static id<MTLTexture> fg_spare_color;
-static u64 fg_spare_w, fg_spare_h, fg_spare_fmt, fg_spare_usage;
+static u64 fg_spare_w, fg_spare_h, fg_spare_fmt, fg_spare_usage, fg_spare_done;
 static id<MTLTexture> fg_interp_out;
 static u64 fg_out_w, fg_out_h, fg_out_fmt, fg_out_usage;
 static id<MTLTexture> fg_interp_out2;
@@ -3798,13 +3841,13 @@ static void fgp_note(int kind, double t, double req_hold_s)
                 rep_hold_n ? rep_hold_sum / (double)rep_hold_n * 1000.0 : 0.0,
                 rep_hold_n ? rep_bias_sum / (double)rep_hold_n * 1000.0 : 0.0);
 #undef FGP_TR
-        fg_idle_note(rep_dt, rep_shown[1]);
+        if (mfx_fg_enabled) fg_idle_note(rep_dt, rep_shown[1]);
     }
 }
 
 static void fgp_watch(id<CAMetalDrawable> d, int kind, double req_hold_s)
 {
-    if (!d || !mfx_fg_enabled) return;
+    if (!d || (!mfx_fg_enabled && stats_enabled() <= 0)) return;
     [d addPresentedHandler:^(id<MTLDrawable> shown) {
         fgp_note(kind, shown.presentedTime, req_hold_s);
     }];
@@ -4394,6 +4437,7 @@ static int async_present_enabled(void)
 
 struct ap_job {
     id<MTLTexture> out_c;
+    id<MTLTexture> prev_c;
     id<MTLTexture> cur_c;
     id<MTLTexture> ov_c;
     id<MTLTexture> pov_c;
@@ -4406,7 +4450,9 @@ struct ap_job {
 
 static id<MTLCommandQueue> ap_queue;
 static id<MTLSharedEvent> ap_ready_ev;
+static id<MTLSharedEvent> ap_cb1_ev;
 static id<MTLSharedEvent> ap_done_ev;
+static MTLSharedEventListener *ap_ev_listener;
 static u64 ap_ready_seq;
 static u64 ap_done_seq;
 static u64 ap_slot_done_val[2];
@@ -4444,6 +4490,46 @@ static void pcore_promote_thread_once(void)
     }
 }
 
+// Advance ap_cb1_ev / ap_done_ev only after all prerequisite GPU events have
+// reached their floor, so a CPU-side bump on allocation or command-buffer
+// failure never retires an earlier live reader or in-flight producer write.
+static void ap_retire_when_ready(u64 prev_done, u64 ready_val, u64 cb1_wait,
+                                 u64 bump_cb1, u64 bump_done)
+{
+    if (bump_cb1 == 0 && bump_done == 0) return;
+    if (!ap_ev_listener) {
+        if (bump_cb1 > 0) bump_shared_event(ap_cb1_ev, bump_cb1);
+        if (bump_done > 0) bump_shared_event(ap_done_ev, bump_done);
+        return;
+    }
+    if (ready_val > 0 && ap_ready_ev && ap_ready_ev.signaledValue < ready_val) {
+        [ap_ready_ev notifyListener:ap_ev_listener atValue:ready_val
+                              block:^(id<MTLSharedEvent> ev, uint64_t val) {
+            (void)ev; (void)val;
+            ap_retire_when_ready(prev_done, 0, cb1_wait, bump_cb1, bump_done);
+        }];
+        return;
+    }
+    if (cb1_wait > 0 && ap_cb1_ev && ap_cb1_ev.signaledValue < cb1_wait) {
+        [ap_cb1_ev notifyListener:ap_ev_listener atValue:cb1_wait
+                            block:^(id<MTLSharedEvent> ev, uint64_t val) {
+            (void)ev; (void)val;
+            ap_retire_when_ready(prev_done, 0, 0, bump_cb1, bump_done);
+        }];
+        return;
+    }
+    if (prev_done > 0 && ap_done_ev && ap_done_ev.signaledValue < prev_done) {
+        [ap_done_ev notifyListener:ap_ev_listener atValue:prev_done
+                             block:^(id<MTLSharedEvent> ev, uint64_t val) {
+            (void)ev; (void)val;
+            ap_retire_when_ready(0, 0, 0, bump_cb1, bump_done);
+        }];
+        return;
+    }
+    if (bump_cb1 > 0) bump_shared_event(ap_cb1_ev, bump_cb1);
+    if (bump_done > 0) bump_shared_event(ap_done_ev, bump_done);
+}
+
 static void *ap_worker_main(void *unused)
 {
     (void)unused;
@@ -4451,15 +4537,18 @@ static void *ap_worker_main(void *unused)
     pcore_promote_thread_once();
     for (;;) {
         struct ap_job job;
+        u64 prev_done = 0;
         pthread_mutex_lock(&ap_lock);
         while (!ap_has_job) pthread_cond_wait(&ap_cv, &ap_lock);
         job = ap_pending;
         ap_pending.out_c = nil;
+        ap_pending.prev_c = nil;
         ap_pending.cur_c = nil;
         ap_pending.ov_c = nil;
         ap_pending.pov_c = nil;
         ap_pending.pipe = nil;
         ap_has_job = 0;
+        prev_done = ap_taken_done;
         if (job.done_val > ap_taken_done) ap_taken_done = job.done_val;
         ap_working = 1;
         pthread_cond_broadcast(&ap_cv);
@@ -4467,8 +4556,12 @@ static void *ap_worker_main(void *unused)
 
         @autoreleasepool {
             if (gpu_dead()) {
-                if (job.done_val > 0) bump_shared_event(ap_done_ev, job.done_val);
+                if (job.done_val > 0) {
+                    bump_shared_event(ap_cb1_ev, job.done_val);
+                    bump_shared_event(ap_done_ev, job.done_val);
+                }
                 job.out_c = nil;
+                job.prev_c = nil;
                 job.cur_c = nil;
                 job.ov_c = nil;
                 job.pov_c = nil;
@@ -4481,7 +4574,11 @@ static void *ap_worker_main(void *unused)
             }
             id<CAMetalDrawable> d_interp = layer ? [layer nextDrawable] : nil;
             id<CAMetalDrawable> d_real = layer ? [layer nextDrawable] : nil;
-            if (d_interp && d_real && ap_queue) {
+            // Allocate both command buffers before encoding or committing either one
+            // so a nil cb1 or cb2 never leaves an orphaned waiter or half-submitted pair.
+            id<MTLCommandBuffer> cb1 = (d_interp && d_real && ap_queue) ? [ap_queue commandBuffer] : nil;
+            id<MTLCommandBuffer> cb2 = cb1 ? [ap_queue commandBuffer] : nil;
+            if (cb1 && cb2) {
                 // 1) Interpolated frame
                 id<MTLTexture> itarget = d_interp.texture;
                 MTLViewport ivp;
@@ -4497,15 +4594,21 @@ static void *ap_worker_main(void *unused)
                 } else {
                     ipass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                 }
-                id<MTLCommandBuffer> cb1 = [ap_queue commandBuffer];
                 [cb1 encodeWaitForEvent:ap_ready_ev value:job.ready_val];
                 id<MTLRenderCommandEncoder> ienc = [cb1 renderCommandEncoderWithDescriptor:ipass];
                 if (iletterboxed) {
                     [ienc setViewport:ivp];
                     [ienc setScissorRect:isc];
                 }
-                [ienc setRenderPipelineState:job.pipe];
-                [ienc setFragmentTexture:job.out_c atIndex:0];
+                if (job.prev_c && fg_guard_pipeline) {
+                    [ienc setRenderPipelineState:fg_guard_pipeline];
+                    [ienc setFragmentTexture:job.out_c atIndex:0];
+                    [ienc setFragmentTexture:job.prev_c atIndex:1];
+                    [ienc setFragmentTexture:job.cur_c atIndex:2];
+                } else {
+                    [ienc setRenderPipelineState:job.pipe];
+                    [ienc setFragmentTexture:job.out_c atIndex:0];
+                }
                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 if (job.ov_c && overlay_pipeline) {
                     [ienc setRenderPipelineState:overlay_pipeline];
@@ -4526,6 +4629,17 @@ static void *ap_worker_main(void *unused)
                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                 }
                 [ienc endEncoding];
+                // Establish explicit GPU completion dependency for cb1's reads
+                // (including job.prev_c / job.out_c) before cb2 advances ap_done_ev.
+                [cb1 encodeSignalEvent:ap_cb1_ev value:job.done_val];
+                u64 cb1_done_v = job.done_val;
+                u64 cb1_prev_v = prev_done;
+                u64 cb1_ready_v = job.ready_val;
+                [cb1 addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    if (done.status == MTLCommandBufferStatusError) {
+                        ap_retire_when_ready(cb1_prev_v, cb1_ready_v, cb1_prev_v, cb1_done_v, 0);
+                    }
+                }];
                 track_drawable_gpu(cb1);
                 fgp_watch(d_interp, 1, 0.0);
                 [cb1 presentDrawable:d_interp];
@@ -4546,7 +4660,6 @@ static void *ap_worker_main(void *unused)
                 } else {
                     rpass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                 }
-                id<MTLCommandBuffer> cb2 = [ap_queue commandBuffer];
                 [cb2 encodeWaitForEvent:ap_ready_ev value:job.ready_val];
                 id<MTLRenderCommandEncoder> renc = [cb2 renderCommandEncoderWithDescriptor:rpass];
                 if (rletterboxed) {
@@ -4575,11 +4688,14 @@ static void *ap_worker_main(void *unused)
                     [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                 }
                 [renc endEncoding];
+                [cb2 encodeWaitForEvent:ap_cb1_ev value:job.done_val];
                 [cb2 encodeSignalEvent:ap_done_ev value:job.done_val];
                 u64 done_v = job.done_val;
+                u64 prev_v = prev_done;
+                u64 ready_v = job.ready_val;
                 [cb2 addCompletedHandler:^(id<MTLCommandBuffer> done) {
                     if (done.status == MTLCommandBufferStatusError) {
-                        bump_shared_event(ap_done_ev, done_v);
+                        ap_retire_when_ready(prev_v, ready_v, done_v, 0, done_v);
                     }
                 }];
                 track_drawable_gpu(cb2);
@@ -4587,19 +4703,32 @@ static void *ap_worker_main(void *unused)
                 [cb2 presentDrawable:d_real afterMinimumDuration:job.pace_dt];
                 [cb2 commit];
             } else if (ap_queue) {
-                // Always advance ap_done_ev so ring-slot waits on `queue` never stall.
-                id<MTLCommandBuffer> cb_nop = [ap_queue commandBuffer];
-                [cb_nop encodeWaitForEvent:ap_ready_ev value:job.ready_val];
-                [cb_nop encodeSignalEvent:ap_done_ev value:job.done_val];
-                u64 done_v = job.done_val;
-                [cb_nop addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                    if (done.status == MTLCommandBufferStatusError) {
-                        bump_shared_event(ap_done_ev, done_v);
+                // Reuse cb1 if only cb2 failed, else try a single nop command buffer.
+                // Never retire an earlier live reader (`prev_done`) ahead of completion.
+                id<MTLCommandBuffer> cb_nop = cb1 ? cb1 : [ap_queue commandBuffer];
+                if (cb_nop) {
+                    [cb_nop encodeWaitForEvent:ap_ready_ev value:job.ready_val];
+                    if (prev_done > 0) {
+                        [cb_nop encodeWaitForEvent:ap_cb1_ev value:prev_done];
+                        [cb_nop encodeWaitForEvent:ap_done_ev value:prev_done];
                     }
-                }];
-                [cb_nop commit];
+                    [cb_nop encodeSignalEvent:ap_cb1_ev value:job.done_val];
+                    [cb_nop encodeSignalEvent:ap_done_ev value:job.done_val];
+                    u64 done_v = job.done_val;
+                    u64 prev_v = prev_done;
+                    u64 ready_v = job.ready_val;
+                    [cb_nop addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                        if (done.status == MTLCommandBufferStatusError) {
+                            ap_retire_when_ready(prev_v, ready_v, prev_v, done_v, done_v);
+                        }
+                    }];
+                    [cb_nop commit];
+                } else {
+                    ap_retire_when_ready(prev_done, job.ready_val, prev_done, job.done_val, job.done_val);
+                }
             }
             job.out_c = nil;
+            job.prev_c = nil;
             job.cur_c = nil;
             job.ov_c = nil;
             job.pov_c = nil;
@@ -4619,8 +4748,13 @@ static int ap_ensure_started(void)
     if (!device) return 0;
     if (!ap_queue) ap_queue = [device newCommandQueue];
     if (!ap_ready_ev) ap_ready_ev = [device newSharedEvent];
+    if (!ap_cb1_ev) ap_cb1_ev = [device newSharedEvent];
     if (!ap_done_ev) ap_done_ev = [device newSharedEvent];
-    if (!ap_queue || !ap_ready_ev || !ap_done_ev) return 0;
+    if (!ap_ev_listener) {
+        dispatch_queue_t q = dispatch_queue_create("macbox.ap.ev", DISPATCH_QUEUE_SERIAL);
+        if (q) ap_ev_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
+    }
+    if (!ap_queue || !ap_ready_ev || !ap_cb1_ev || !ap_done_ev || !ap_ev_listener) return 0;
     pthread_mutex_lock(&ap_lock);
     if (!ap_started) {
         pthread_t th;
@@ -4743,9 +4877,11 @@ static NTSTATUS present(void *p)
                         if (prev_matches) {
                             int slot = (int)(fg_async_seq & 1ull);
                             NSMutableArray *fg_retain = [NSMutableArray new];
+                            id<MTLTexture> old_cur_slot = fg_curr_color;
                             id<MTLTexture> cur_c = mfx_ensure_private_tex(
                                 &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
                                 out_w, out_h, asrc.pixelFormat, col_u, fg_retain);
+                            if (cur_c != old_cur_slot) fg_curr_done = 0;
                             id<MTLTexture> out_c = (slot == 0)
                                 ? mfx_ensure_private_tex(
                                     &fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
@@ -4814,8 +4950,9 @@ static NTSTATUS present(void *p)
                                     order_wait(cb_interp, queue_order_seq);
                                 }
                                 u64 slot_wait_val = ap_slot_done_val[slot];
-                                if (ap_slot_done_val[slot] > 0) {
-                                    [cb_interp encodeWaitForEvent:ap_done_ev value:ap_slot_done_val[slot]];
+                                if (fg_curr_done > slot_wait_val) slot_wait_val = fg_curr_done;
+                                if (slot_wait_val > 0) {
+                                    [cb_interp encodeWaitForEvent:ap_done_ev value:slot_wait_val];
                                 }
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 if (error_info_level() > 0) fg_blit.label = @"fg-blit-async";
@@ -4870,7 +5007,8 @@ static NTSTATUS present(void *p)
                                 fg.farPlane = far_p;
                                 fg.fieldOfView = fov_d;
                                 fg.aspectRatio = (float)out_w / (float)out_h;
-                                fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
+                                BOOL reset_fg = (fg_need_reset || fg_snap_reset) ? YES : NO;
+                                fg.shouldResetHistory = reset_fg;
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 fg.fence = fence;
                                 [fg encodeToCommandBuffer:cb_interp];
@@ -4936,12 +5074,21 @@ static NTSTATUS present(void *p)
                                 attach_residency(cb_interp);
                                 [cb_interp commit];
 
+                                // Track per-texture async reader completion so `old_prev`
+                                // (becoming `fg_spare_color`, then `fg_curr_color` two frames
+                                // later) is never overwritten before cb1 finishes reading it.
+                                int use_guard = fg_guard_should_apply(
+                                    cur_kind, reset_fg ? 1 : 0, fg_guard_pipeline != nil,
+                                    fg_prev_color != nil, cur_c != nil);
+                                u64 old_prev_done = use_guard ? done_val : fg_prev_done;
+                                u64 cur_done = fin_c ? 0 : done_val;
+
                                 // 3-slot color ring rotation: prev <- curr <- spare <- old prev.
                                 id<MTLTexture> old_prev = fg_prev_color;
                                 u64 op_w = fg_prev_w, op_h = fg_prev_h, op_f = fg_prev_fmt, op_u = fg_prev_usage;
-                                fg_prev_color = fg_curr_color; fg_prev_w = fg_curr_w; fg_prev_h = fg_curr_h; fg_prev_fmt = fg_curr_fmt; fg_prev_usage = fg_curr_usage;
-                                fg_curr_color = fg_spare_color; fg_curr_w = fg_spare_w; fg_curr_h = fg_spare_h; fg_curr_fmt = fg_spare_fmt; fg_curr_usage = fg_spare_usage;
-                                fg_spare_color = old_prev; fg_spare_w = op_w; fg_spare_h = op_h; fg_spare_fmt = op_f; fg_spare_usage = op_u;
+                                fg_prev_color = fg_curr_color; fg_prev_w = fg_curr_w; fg_prev_h = fg_curr_h; fg_prev_fmt = fg_curr_fmt; fg_prev_usage = fg_curr_usage; fg_prev_done = cur_done;
+                                fg_curr_color = fg_spare_color; fg_curr_w = fg_spare_w; fg_curr_h = fg_spare_h; fg_curr_fmt = fg_spare_fmt; fg_curr_usage = fg_spare_usage; fg_curr_done = fg_spare_done;
+                                fg_spare_color = old_prev; fg_spare_w = op_w; fg_spare_h = op_h; fg_spare_fmt = op_f; fg_spare_usage = op_u; fg_spare_done = old_prev_done;
                                 fg_prev_kind = cur_kind;
                                 fg_async_seq++;
 
@@ -4951,6 +5098,7 @@ static NTSTATUS present(void *p)
 
                                 struct ap_job job;
                                 job.out_c = shown_c;
+                                job.prev_c = use_guard ? old_prev : nil;
                                 job.cur_c = fin_c ? fin_c : cur_c;
                                 job.ov_c = ov_c;
                                 job.pov_c = pov_c;
@@ -5076,9 +5224,11 @@ static NTSTATUS present(void *p)
                             }
                             fg_seed_src = cur_src;
                             fg_prev_kind = cur_kind;
+                            id<MTLTexture> old_prev_slot = fg_prev_color;
                             id<MTLTexture> seed = mfx_ensure_private_tex(
                                 &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
                                 out_w, out_h, src.pixelFormat, col_u, nil);
+                            if (seed != old_prev_slot) fg_prev_done = 0;
                             if (seed) {
                                 fg_seed_dst = seed;
                                 fg_seeded_this_frame = 1;
@@ -5092,9 +5242,11 @@ static NTSTATUS present(void *p)
                             drawable_interp = nil;
                         } else {
                             NSMutableArray *fg_retain = [NSMutableArray new];
+                            id<MTLTexture> old_cur_slot = fg_curr_color;
                             id<MTLTexture> cur_c = mfx_ensure_private_tex(
                                 &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
                                 out_w, out_h, src.pixelFormat, col_u, fg_retain);
+                            if (cur_c != old_cur_slot) fg_curr_done = 0;
                             id<MTLTexture> out_c = mfx_ensure_private_tex(
                                 &fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
                                 out_w, out_h, src.pixelFormat, out_u, fg_retain);
@@ -5122,6 +5274,10 @@ static NTSTATUS present(void *p)
                                 id<MTLCommandBuffer> cb_interp = new_command_buffer(queue, 1, @"fg-interp-sync");
                                 if (queue_order_event && queue_order_seq > 0) {
                                     order_wait(cb_interp, queue_order_seq);
+                                }
+                                if (fg_curr_done > 0 && ap_done_ev) {
+                                    [cb_interp encodeWaitForEvent:ap_done_ev value:fg_curr_done];
+                                    fg_curr_done = 0;
                                 }
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 if (error_info_level() > 0) fg_blit.label = @"fg-blit-sync";
@@ -5165,7 +5321,8 @@ static NTSTATUS present(void *p)
                                 fg.farPlane = far_p;
                                 fg.fieldOfView = fov_d;
                                 fg.aspectRatio = (float)out_w / (float)out_h;
-                                fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
+                                BOOL reset_fg = (fg_need_reset || fg_snap_reset) ? YES : NO;
+                                fg.shouldResetHistory = reset_fg;
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 fg.fence = fence;
                                 [fg encodeToCommandBuffer:cb_interp];
@@ -5217,8 +5374,15 @@ static NTSTATUS present(void *p)
                                     [ienc setViewport:ivp];
                                     [ienc setScissorRect:isc];
                                 }
-                                [ienc setRenderPipelineState:pipeline];
-                                [ienc setFragmentTexture:shown_c atIndex:0];
+                                if (fg_guard_should_apply(cur_kind, reset_fg ? 1 : 0, fg_guard_pipeline != nil, fg_prev_color != nil, cur_c != nil)) {
+                                    [ienc setRenderPipelineState:fg_guard_pipeline];
+                                    [ienc setFragmentTexture:shown_c atIndex:0];
+                                    [ienc setFragmentTexture:fg_prev_color atIndex:1];
+                                    [ienc setFragmentTexture:cur_c atIndex:2];
+                                } else {
+                                    [ienc setRenderPipelineState:pipeline];
+                                    [ienc setFragmentTexture:shown_c atIndex:0];
+                                }
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 if (a->overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
@@ -5280,6 +5444,7 @@ static NTSTATUS present(void *p)
                                 tmp_u = fg_prev_h; fg_prev_h = fg_curr_h; fg_curr_h = tmp_u;
                                 tmp_u = fg_prev_fmt; fg_prev_fmt = fg_curr_fmt; fg_curr_fmt = tmp_u;
                                 tmp_u = fg_prev_usage; fg_prev_usage = fg_curr_usage; fg_curr_usage = tmp_u;
+                                tmp_u = fg_prev_done; fg_prev_done = fg_curr_done; fg_curr_done = tmp_u;
 
                                 fg_paced_real = 1;
                                 fg_pace_dt = pace_dt;
@@ -5310,6 +5475,10 @@ static NTSTATUS present(void *p)
         id<MTLCommandBuffer> commands = new_command_buffer(queue, 1, @"present");
         if (queue_order_event && queue_order_seq > 0) {
             order_wait(commands, queue_order_seq);
+        }
+        if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && fg_prev_done > 0 && ap_done_ev != nil, 0)) {
+            [commands encodeWaitForEvent:ap_done_ev value:fg_prev_done];
+            fg_prev_done = 0;
         }
         int pres_fence_armed = 0;
         if (__builtin_expect(fg_cal_cur != nil, 0)) {

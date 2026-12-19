@@ -115,6 +115,11 @@ impl Pending {
                     made = made.is_some(),
                     "metal pipeline made"
                 );
+                // The render pipeline it draws with, by its render key.
+                #[cfg(feature = "diagnostics")]
+                if let Some(line) = made.as_ref().and_then(|p| p.render_log.clone()) {
+                    log("metal", &self.key, || line);
+                }
                 let _ = self.metal.set(made);
                 return None;
             }
@@ -192,7 +197,8 @@ pub(crate) fn log_built(key: &str) {
 /// key created (`created`, its shaders, its state as described) and first
 /// drawn or dispatched with (`used`), and its host pipeline's library name
 /// once made or loaded (`built`, also from the pre-build), to compare what
-/// a run creates with what the pre-build makes.
+/// a run creates with what the pre-build makes; on Metal, its render
+/// pipeline's render key and whether it was shared (`metal`).
 #[cfg(feature = "diagnostics")]
 fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
     use std::collections::HashSet;

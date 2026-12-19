@@ -30,15 +30,31 @@ device while it plays; every tone after the switch must come from the new
 device.
 
 `tools/macos/tests/coreaudio-follow-default-decision.sh` is the automated
-check: it builds the device decision from both patches natively with a
+decision check: it builds the device decision from both patches natively with a
 stubbed default device and needs no Wine, no audio device and plays no sound.
 
+`tools/macos/tests/coreaudio-follow-default-rebind.sh` exercises live rebinding
+synchronization natively under ThreadSanitizer (stream release during paused
+rebind backoff and unit open, exclusive render-callback ownership across the
+old/replacement overlap window, and failed replacement leaving the original
+unit usable) without requiring Wine or audio hardware.
+
+`tools/macos/tests/coreaudio-follow-default.sh` exercises WASAPI stream setup,
+volume control, and teardown under CrossOver Wine with
+`MACBOX_AUDIO_FOLLOW_DEFAULT` enabled (default) and disabled (`=0`).
+
 A render stream follows macOS when it is opened on the current default output
-device. A stream opened on the device the driver last listed as the default
-endpoint is opened on the current default instead, so it follows as well. The
-driver receives only a device id, so a stream explicitly opened on that
-previously listed device cannot be told apart from one opened on "the default
-endpoint": after a switch it follows macOS to the new default as well. Set
+device: `coreaudio-follow-default-output.patch` tracks
+`kAudioHardwarePropertyDefaultOutputDevice` changes on a serial dispatch queue
+and hot-swaps active streams onto the new `HALOutput` device (retrying briefly
+during Bluetooth route handoff), synchronizing stream teardown and preventing
+concurrent render callbacks from double-consuming the stream. A stream opened
+on the device the driver last listed as the default endpoint is opened on the
+current default instead (`coreaudio-follow-default-reopen.patch`), so it
+follows as well. The driver receives only a device id, so a stream explicitly
+opened on that previously listed device cannot be told apart from one opened on
+"the default endpoint": after a switch it follows macOS to the new default as
+well (until re-enumeration lists the new default). Set
 `MACBOX_AUDIO_FOLLOW_DEFAULT=0` to pin every stream to the device it was
 opened on.
 
@@ -83,6 +99,7 @@ This table lists the most used variables. The full reference, checked against th
 | `MACBOX_FIDELITYFX_SPATIAL=0` | Disable the native MetalFX stand-in and run the title's own FidelityFX binaries (`DeserializeComputePipelineStateX` currently returns `E_NOTIMPL`; use `MACBOX_FIDELITYFX_METALFX` to choose the upscaler mode) |
 | `MACBOX_FIDELITYFX_METALFX=temporal\|spatial\|bilinear` | Select the MetalFX upscaler backend (`temporal` default: `MTLFXTemporalScaler` with Halton jitter; `spatial`: `MTLFXSpatialScaler`; `bilinear`: compute fallback). Temporal needs Wine's loader to have a valid code signature, which `setup.sh` gives it. Without one the bridge uses the spatial scaler and says why, but the title still jitters its frames for temporal, so the image shimmers until `./setup.sh` is run or `spatial` is set |
 | `MACBOX_METALFX_FG=1` | MetalFX frame generation (`MTLFXFrameInterpolator`, macOS 26+). It interpolates from the depth and motion vectors the title hands its FidelityFX temporal upscaler, so it only works once the title dispatches that upscaler (`MetalFX upscaling recorded` in the log). Many titles do so only in gameplay; some only under another console profile (`--console series-s`) or another upscaler setting in the title. The log says `MetalFX Frame Generation active` when the first frame is interpolated, and says once if none has been after 60 s of presented frames, whether the upscaler ran at all, and that `MACBOX_FG_AUTO=1` (`--fg-auto`) gives frame generation to a title that does its own anti-aliasing instead. The FPS HUD shows `FG` only while interpolated frames are shown |
+| `MACBOX_METALFX_FG_GUARD=1` | Opt-in present-pass color guard for MetalFX frame generation (default off). When presenting an interpolated frame (`cur_kind == 0`, `!reset_fg`), samples `mid`, `prev`, and `curr` in `fg_guard_fragment` to blend outlier ghost pixels back toward `(prev + curr) * 0.5` where `prev` and `curr` agree, while preserving moving bright highlights and bypassing resets and pre-UI composited frames |
 | `MACBOX_FG_AUTO=1` | With `MACBOX_METALFX_FG=1`: frame generation for titles that never dispatch their FidelityFX upscaler (their own TAA). It works on render-target *shapes* (size and format), not passes: the scene depth size is, of the depth targets written together with a colour target of their size, the size with the most draws over the last 30 frames (not the largest: UI passes often have an output-size depth target; `fg auto: scene depth size ...` in each report); per frame, the velocity shape is the two-channel 16-bit colour shape of that size (RG16 float/unorm/snorm; RG16 uint/sint, RG32F and RGBA16F as fallbacks, which never top a frame while an RG16 one was written in the last 120 frames) with the most draws summed over every pass writing it, with or without depth, and the depth shape the depth shape of that size with the most draws. A (velocity, depth) shape that tops at least 80% of the last 30 frames is locked (`fg auto: locked ... (top in N of the last 30 frames)`; one topping 80% of the last 120 replaces it, `fg auto: relocked`). Each frame then takes one depth and motion snapshot, right after the pass predicted to be the last one writing the velocity shape (the fewest such passes of the last 8 frames), with the scene depth texture last written (`macbox_metal: fg auto: first snapshot taken ...`; the velocity pass's viewport on change: `fg auto: velocity pass viewport X,Y WxH of WxH (the whole target\|part of the target ...)`, interpolation maps the whole velocity target onto the presented image). After 300 frames, then every 1800, it logs the top 5 candidates (`fg auto: candidate WxH fmt=.. draws=.. passes=.. textures=.. depth=WxH fmt=.. last pass#=.. frames=.. top=.. (%)`, per frame), the passes writing the presented texture (`fg auto: ui presented ...`) and the 15 render-target shapes with the most draws (`fg auto: target ...`); formats are `MTLPixelFormat` values. Camera defaults: near 0.1, far 1000, 60°, no jitter. If no frame was interpolated and no snapshot taken after 60 s of presented frames, the log says so once and points at the `fg auto: report` lines. `./macbox.sh --fg-auto` sets it and turns `MACBOX_METALFX_FG=1` on, also over a preset that turns it off; with `--no-fg` or `MACBOX_METALFX_FG=0` in the environment it leaves `--fg-auto` out and says so. Default off |
 | `MACBOX_FG_AUTO_MV=px\|uv\|ndc[,-]` | `MACBOX_FG_AUTO=1`: motion-vector units of the found velocity target (`uv`: scaled by its width and height; `ndc`: half of them, y flipped; `,-` negates). Unset (default), the bridge calibrates them: for up to the first 60 frames with camera motion after the lock it does not interpolate, compares on a coarse grid the current image against the previous one warped by the motion read in each unit and sign and not at all, and applies the best (`macbox_metal: fg auto: mv calib err zero=.. px=.. ... -> uv,- scale=..`). If the best is not at least 15% below zero motion the target is rejected (`fg auto: rejected`: no frame generation for it; calibrated again after 1800 snapshots, 3 tries). `MACBOX_METALFX_FG_MV_SCALE=<x>,<y>` overrides the scale and skips the calibration |
 | `MACBOX_FG_AUTO_DEPTH_REV=0\|1` | `MACBOX_FG_AUTO=1`: depth direction when the depth target's clear was not seen (a clear below 0.5 means reversed depth; default `1`) |
@@ -108,7 +125,7 @@ This table lists the most used variables. The full reference, checked against th
 | `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_TITLE_ARGV=1` | Give the title `argv` = its exe plus the arguments after `--`, in place of MacBox's own command line |
 | `MACBOX_PACKAGE_OVERLAY=<dir>` | Opt-in read-only overlay directory layered in front of virtual `G:` drive |
-| `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing). Profiling adds overhead, particularly at level `3`, and can affect benchmarks. At any level, a `metal frame times` line every 5 s lists each frame's present-to-present time in ms; the `metal frame summary` line always carries their p50/p95/p99, maximum and count over 100 ms |
+| `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing). Profiling adds overhead, particularly at level `3`, and can affect benchmarks. At any level, `fg pacing` reports shown and dropped drawables and `glass_ms` even with frame generation off. Intervals of one second or more are excluded from `glass_ms`. A `metal frame times` line every 5 s lists each frame's present-to-present time in ms; the `metal frame summary` line always carries their p50/p95/p99, maximum and count over 100 ms |
 | `MACBOX_METAL_SAMPLE_ONCE=1` | With Metal stats level 2 or 3, stop bridge profiling after logging the first hardware timing window with at least 15 frames and at least 35 ms of command-buffer time per frame. Unset or `0` keeps profiling continuous. This does not change rendering or other diagnostics. |
 | `MACBOX_METAL_ERROR_INFO=1\|2` | GPU error diagnostics (`1`: encoder status and labels; `2`: also splits compute encoders to identify the failing pipeline). Level `2` can significantly reduce performance; disable it when benchmarking and use it only to investigate GPU errors. |
 | `MACBOX_METAL_FRAME_TRACE=1` | Log per-present CPU work, pending pipeline requests, and cumulative Metal archive counters |
@@ -144,7 +161,7 @@ This table lists the most used variables. The full reference, checked against th
 | `MACBOX_SHADER_CLEAN=0\|1` | Toggle IR cleanup passes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_SHADER_DUMP_DIR=<dir>` | Write each translated compute shader once as `<hash>.dxil` (and `<hash>.metal` when MSL was made; the first run with it translates compute shaders again, to make that) to a directory outside the repo, in the format `MACBOX_SHADER_OVERRIDE_DIR` reads back. Keep dumps local: they are derived from title code |
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
-| `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the `AudioDeviceID` they were opened on (`kAudioUnitSubType_HALOutput`) instead of following macOS default output changes (`kAudioUnitSubType_DefaultOutput`). Without it, a stream explicitly opened on the device that was the default when endpoints were listed also follows, since the driver cannot tell it from the default endpoint. Only the value `0` turns following off |
+| `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the `AudioDeviceID` they were opened on (`kAudioUnitSubType_HALOutput`) instead of binding to and live-rebinding on macOS `kAudioHardwarePropertyDefaultOutputDevice` changes (`MACBOX_AUDIO_FOLLOW_DEFAULT` defaults to on). Without it, a stream explicitly opened on the device that was last listed as the default also follows until endpoints are re-listed, since the driver cannot tell it from the default endpoint. Only the value `0` turns following off |
 | `MACBOX_EFFICIENCY_MODE=1` | Keep Windows process power throttling (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`) instead of opting out of it at startup |
 | `MACBOX_PROCESS_PRIORITY=normal\|0` | Keep normal Windows process priority instead of raising it to `ABOVE_NORMAL_PRIORITY_CLASS` |
 | `MACBOX_APU_ASYNC=0` | Decode `XApu` Opus commands on the calling thread instead of the default pool of 4 workers, sharded by stream (`MACBOX_APU_WORKERS=<n>` sets the worker count, at most 8) |
@@ -158,8 +175,10 @@ This table lists the most used variables. The full reference, checked against th
 | `MACBOX_TEXTURE_BACK_GRACE=<frames>` | Frames a texture the title mapped to read stays copied back after its last read map closes (default `120`); a later read map first catches it up |
 | `MACBOX_MOUSE_PAD=0\|1` | Native AppKit mouse-to-gamepad look (`Click window` to capture & hide cursor, `LMB` = RT, `RMB` = LT, `Scroll` = LB/RB, `Option`+`Esc` / `F8` releases, plain `Esc` goes to the title; default `1`) |
 | `MACBOX_MOUSE_SENS=<float>` | Mouse-to-right-stick sensitivity multiplier (default `1.0`, clamped to `0.1`–`8`; values below `0.1` are read as the old per-delta scale and divided by `0.025`) |
+| `MACBOX_PAD_RUMBLE=0` | Disable native controller vibration |
+| `MACBOX_USB_GIP=1` | Opt in to direct IOKit USB GIP polling for third-party Xbox controllers (`0xFF/0x47/0xD0`) not bound by macOS `GameController.framework` (default off) |
 | `MACBOX_ONE_PAD=1` | The title sees one pad that is always there, the keyboard's stand-in, fed by the keyboard, the mouse and every controller (the buttons of all; of each stick axis and trigger, the one pushed furthest), so keyboard and controller work at the same time (`./macbox.sh --one-pad`). Without it the stand-in is there only while no connected controller has reported input, and a title that keeps to the pad it started with can lose it when a controller comes on. The cost: the controllers are no longer pads of their own, so two controllers are one player; the title's rumble goes to every controller. The log says `one pad: the title sees one pad ...` when it is on. Default off |
-| `MACBOX_PAD_USB_RUMBLE=0` | Leave a wired (USB) Xbox controller's rumble to Core Haptics, which does not reach the pad, instead of writing it to the pad's HID device (see Controllers). Default on |
+| `MACBOX_PAD_USB_RUMBLE=0` | Disable direct USB GIP rumble and leave a wired (USB) Xbox controller's rumble to Core Haptics, which does not reach the pad, instead of writing it to the pad's HID device (see Controllers). Default on |
 | `MACBOX_PAD_AUDIO_HAPTICS=0` | Leave a wired (USB) DualSense's rumble to Core Haptics instead of playing the two motors as tones on the pad's haptic audio channels (see Controllers). Default on |
 | `MACBOX_PAD_RUMBLE_FLOOR=<fraction>` | The level a motor that is on starts at, for controllers that take rumble through Core Haptics, and for a wired DualSense's audio haptics: a level `x` the title sets plays at `floor + (1 - floor) * x`, and 0 stays off. `0` to `0.5`, `0` turns it off; default `0.10` on a DualSense, `0` on other controllers (see Controllers) |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
@@ -280,6 +299,14 @@ log says why. `MACBOX_PAD_AUDIO_HAPTICS=0` turns this off.
 `tools/macos/tests/pad-audio-haptics.sh` checks the report, the variable, the
 pairing of the pad with its audio device, the levels and the samples; with
 `--probe` it plays each motor on a connected wired DualSense.
+
+For third-party wired Xbox GIP controllers
+(USB class `0xFF`, subclass `0x47`, protocol `0xD0`) that macOS
+`GameController.framework` does not claim, `MACBOX_USB_GIP=1` enables direct
+user-space IOKit USB GIP polling (opt-in, off by default) and `0x09` rumble
+packets (`MACBOX_PAD_USB_RUMBLE=0` disables USB rumble). Pads already claimed
+by `GameController.framework` remain exclusively on the framework path so a
+controller never occupies two slots or receives competing rumble.
 A title profile (`MACBOX_TITLE_HOOKS`) with a `[pad_effects]` section also passes
 the title's adaptive trigger and light bar effects on to a DualSense;
 `MACBOX_PAD_EFFECTS=0` leaves them out.
